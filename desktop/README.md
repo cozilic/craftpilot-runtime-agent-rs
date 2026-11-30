@@ -63,8 +63,12 @@ C#-del skriver — detaljerade feltexter och själva agentloggen — är kvar p�
 spelare online, RAM, disk och nätverkstrafik. Statistiken hämtas lokalt från Docker, Windows och
 serverdata-mappen; mastern behöver inte vara nåbar.
 
-Nodnamnet läses ur agentloggen (`node_name=...`). Det kräver en agentimage som skriver ut namnet
-vid start och när panelen byter namn på noden — äldre images visar i stället datorns hostname.
+Nodnamnet hämtas från agentens state-fil (`node_name` i `state.json`), där agenten sparar namnet
+mastern skickar i claim-svaret. Panelen läser filen med `docker exec` i stället för att bara titta
+på de senaste loggraderna, så namnet står kvar även när agenten kört länge. Loggen (`node_name=...`)
+används som reserv när containern inte svarar, och panelen minns det senast kända namnet i sina
+egna inställningar så det står kvar efter en omstart med stoppad agent. En äldre image som inte
+sparat namnet visar i stället datorns hostname.
 Spelarantalet kommer från Minecrafts server-list-ping mot serverns publicerade port; en server som
 inte svarar visas som **—** i stället för noll spelare.
 
