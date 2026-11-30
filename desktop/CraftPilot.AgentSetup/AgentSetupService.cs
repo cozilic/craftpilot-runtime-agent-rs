@@ -156,7 +156,25 @@ public sealed class AgentSetupService
                 var pendingCode = ClaimCodeParser.ExtractPending(logs);
                 var completed = pendingCode is null
                     && logs.Contains(ClaimCodeParser.CompletedMarker, StringComparison.OrdinalIgnoreCase);
-                _nodeName = NodeNameParser.Extract(logs) ?? _nodeName;
+                // State-filen har namnet mastern skickade, oavsett hur mycket
+                // agenten hunnit logga sedan dess. Loggen är reserv när containern
+                // inte svarar på exec (t.ex. precis efter en omstart), och det
+                // sparade namnet gäller när panelen startat om med stoppad agent.
+                var saved = _settings.Load();
+                var known = (status.AgentRunning ? await ReadNodeNameFromStateAsync(ct) : null)
+                    ?? NodeNameParser.Extract(logs);
+                if (known is not null)
+                {
+                    _nodeName = known;
+                    if (!string.Equals(saved.NodeName, known, StringComparison.Ordinal))
+                    {
+                        _settings.SaveNodeName(known);
+                    }
+                }
+                else
+                {
+                    _nodeName ??= saved.NodeName;
+                }
                 status = CopyStatus(
                     status,
                     enrollmentCompleted: completed,
@@ -986,6 +1004,30 @@ public sealed class AgentSetupService
             ct);
 
         return ClaimCodeParser.StripAnsi(logs.Combined).Trim();
+    }
+
+    /// <summary>
+    /// Nodnamnet som agenten fått av mastern och sparat i sin state-fil.
+    /// Filen läses i containern, så panelen inte behöver gissa från loggen —
+    /// den raden skrivs bara när namnet ändras och faller annars ur
+    /// <c>--tail 300</c>.
+    /// </summary>
+    private async Task<string?> ReadNodeNameFromStateAsync(CancellationToken ct)
+    {
+        var state = await RunAsync(
+            "docker",
+            [
+                "exec",
+                ContainerName,
+                "sh",
+                "-c",
+                "cat \"${CRAFTPILOT_AGENT_STATE_DIR:-/var/lib/craftpilot-agent}/state.json\"",
+            ],
+            TimeSpan.FromSeconds(5),
+            null,
+            ct);
+
+        return state.ExitCode == 0 ? StateNodeNameParser.Extract(state.StdOut) : null;
     }
 
     private async Task<DockerCheck> CheckDockerAsync(CancellationToken ct)

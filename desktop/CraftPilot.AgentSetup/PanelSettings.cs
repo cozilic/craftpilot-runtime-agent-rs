@@ -57,6 +57,14 @@ public sealed class PanelSettingsStore
         /// </summary>
         public bool AgentStoppedByUser { get; init; }
 
+        /// <summary>
+        /// Senast kända nodnamn från mastern. Agentens state-fil är källan,
+        /// men den går bara att läsa medan containern kör; efter en omstart
+        /// av panelen med stoppad agent visas det sparade namnet i stället
+        /// för datornamnet.
+        /// </summary>
+        public string? NodeName { get; init; }
+
         public static Snapshot Default { get; } =
             new(UpdateCheckIntervals.Daily, null, null, null);
     }
@@ -116,6 +124,20 @@ public sealed class PanelSettingsStore
         lock (_gate)
         {
             var snapshot = Read() with { AgentStoppedByUser = stopped };
+            Write(snapshot);
+            return snapshot;
+        }
+    }
+
+    /// <summary>
+    /// Sparar nodnamnet mastern skickade, så panelen kan visa det även när
+    /// agenten är stoppad. Ett tomt namn rensar det sparade värdet.
+    /// </summary>
+    public Snapshot SaveNodeName(string? name)
+    {
+        lock (_gate)
+        {
+            var snapshot = Read() with { NodeName = string.IsNullOrWhiteSpace(name) ? null : name.Trim() };
             Write(snapshot);
             return snapshot;
         }
