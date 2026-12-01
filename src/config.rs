@@ -19,6 +19,13 @@ pub struct Config {
     pub server_data_root: PathBuf,
     pub agent_version: String,
     pub hostname: String,
+    /// `CRAFTPILOT_RUNTIME_KIND`: kör noden containrar (`docker`, default) eller
+    /// processer direkt på värden (`process`). Mastern behandlar ett utelämnat
+    /// värde som `docker`.
+    pub runtime_kind: RuntimeKind,
+    /// `CRAFTPILOT_JAVA_HOME`: en redan installerad JRE. Används bara när
+    /// versionen matchar exakt, aldrig i stället för en egen installation.
+    pub java_home: Option<PathBuf>,
     /// Agentens egen adress (2026-11-16): den IP panelen/proxyn når maskinen
     /// på. Rapporteras vid anmälan så claim-formuläret kan föreslå rätt värde
     /// i stället för att gissa `host.docker.internal`. `None` när adressen
@@ -52,6 +59,32 @@ pub struct Config {
     pub sftp: SftpSettings,
     /// Portfri anslutning (docs/RUNTIME-NODE-TUNNEL.md).
     pub tunnel: TunnelSettings,
+}
+
+/// Hur noden kör servrar (`runtime_nodes.runtime_kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeKind {
+    Docker,
+    Process,
+}
+
+impl RuntimeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuntimeKind::Docker => "docker",
+            RuntimeKind::Process => "process",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "docker" => Ok(RuntimeKind::Docker),
+            "process" => Ok(RuntimeKind::Process),
+            _ => Err(AgentError::Config(
+                "CRAFTPILOT_RUNTIME_KIND must be docker or process".into(),
+            )),
+        }
+    }
 }
 
 /// Inställningar för nodens SFTPGo. Mastern äger *vad* som får finnas;
@@ -116,6 +149,8 @@ impl Config {
             server_data_root: state_dir.join("servers"),
             agent_version: "test-agent".to_string(),
             hostname: "test-host".to_string(),
+            runtime_kind: RuntimeKind::Docker,
+            java_home: None,
             reported_address: None,
             poll_seconds: 5,
             claim_code_refresh_seconds: 25 * 60,
@@ -243,6 +278,16 @@ impl Config {
             ));
         }
 
+        let runtime_kind = RuntimeKind::parse(&env_or("CRAFTPILOT_RUNTIME_KIND", "docker"))?;
+        let java_home = optional_env("CRAFTPILOT_JAVA_HOME").map(PathBuf::from);
+        if let Some(home) = java_home.as_deref() {
+            if !home.is_absolute() {
+                return Err(AgentError::Config(
+                    "CRAFTPILOT_JAVA_HOME must be an absolute path".into(),
+                ));
+            }
+        }
+
         Ok(Self {
             master_url,
             node_id: optional_env("CRAFTPILOT_NODE_ID"),
@@ -251,6 +296,8 @@ impl Config {
             // Byggversionen (build.rs), inte Cargo-paketets platshållare.
             agent_version: crate::build_info::AGENT_VERSION.to_string(),
             hostname: detect_hostname(),
+            runtime_kind,
+            java_home,
             reported_address: detect_host_address(),
             poll_seconds,
             claim_code_refresh_seconds: 25 * 60,
@@ -613,6 +660,18 @@ fn detect_hostname() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_runtime_kind_is_docker_unless_the_env_says_process() {
+        assert_eq!(RuntimeKind::parse("").unwrap(), RuntimeKind::Docker);
+        assert_eq!(RuntimeKind::parse("docker").unwrap(), RuntimeKind::Docker);
+        assert_eq!(
+            RuntimeKind::parse(" Process ").unwrap(),
+            RuntimeKind::Process
+        );
+        assert!(RuntimeKind::parse("vm").is_err());
+        assert_eq!(RuntimeKind::Process.as_str(), "process");
+    }
 
     #[test]
     fn refuses_a_missing_or_blank_master_url() {

@@ -7,6 +7,7 @@ mod docker_api;
 mod error;
 mod file_tree;
 mod files;
+mod java;
 mod migrations;
 mod model;
 mod ping;

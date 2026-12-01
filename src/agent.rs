@@ -10,6 +10,7 @@ use tracing::{debug, info, warn};
 
 use crate::api::MasterClient;
 use crate::config::Config;
+use crate::config::RuntimeKind;
 use crate::docker::Docker;
 use crate::error::{AgentError, Result};
 use crate::file_tree::{FileTreeIndex, SYNC_BATCH};
@@ -82,6 +83,12 @@ pub struct Agent {
     /// Servrar som körs som barnprocesser (native-läge, se
     /// docs/RUNTIME-NODE-PROCESS.md i mastern). Tom i containerläget.
     processes: crate::process::ProcessManager,
+    /// JRE-installationen. Bara en process-nod använder den, men fältet finns
+    /// alltid så `capabilities()` inte behöver grenas.
+    java: crate::java::JavaRuntime,
+    /// JRE-huvudversionerna som faktiskt fungerar på noden. Rapporteras vid
+    /// anmälan, inte i hjärtat — mastern placerar efter det.
+    java_majors: Vec<u32>,
     snapshot: Snapshotter,
     files: Files,
     file_tree: Arc<FileTreeIndex>,
@@ -159,7 +166,12 @@ impl Agent {
         );
         let processes = crate::process::ProcessManager::new(
             cfg.state_dir.join("runtime").join("jre"),
+            cfg.java_home.clone(),
             std::time::Duration::from_secs(cfg.stop_grace_seconds.max(1)),
+        );
+        let java = crate::java::JavaRuntime::new(
+            cfg.state_dir.join("runtime").join("jre"),
+            cfg.java_home.clone(),
         );
         Ok(Self {
             cfg,
@@ -167,6 +179,8 @@ impl Agent {
             api,
             docker,
             processes,
+            java,
+            java_majors: Vec::new(),
             snapshot,
             files,
             file_tree,
@@ -191,6 +205,7 @@ impl Agent {
     pub async fn run(mut self) -> Result<()> {
         self.remove_disabled_sftp().await;
         self.remove_disabled_tunnel()?;
+        self.install_java().await;
         self.file_tree.start();
         self.start_session().await?;
         let result = self.main_loop().await;
@@ -198,6 +213,26 @@ impl Agent {
         // avstängning ska ändå städa innan processen avslutas.
         self.processes.shutdown().await;
         result
+    }
+
+    /// JRE:n måste finnas innan agenten anmäler sig. Mastern placerar bara en
+    /// server på en nod som redan annonserar rätt Java, så en JRE som hämtas
+    /// först vid START är en återvändsgränd: ingen `java_versions`, inget
+    /// START-kommando. En misslyckad nedladdning stoppar inte agenten — den
+    /// anmäler sig med de versioner som finns, och panelen säger att noden
+    /// saknar Java i stället för att skapa en server som inte kan starta.
+    async fn install_java(&mut self) {
+        if self.cfg.runtime_kind != RuntimeKind::Process {
+            return;
+        }
+
+        let majors = self.java.ensure(crate::java::INSTALL_BEFORE_ENROLL).await;
+        info!(
+            java_versions = ?majors,
+            runtime = %self.java.runtime_root().display(),
+            "java runtimes available"
+        );
+        self.java_majors = majors;
     }
 
     /// SFTP kan ha varit påslaget tidigare. Containern kör med restart-policy,
@@ -267,7 +302,10 @@ impl Agent {
             self.cfg.node_id.clone(),
             self.cfg.registration_token.clone(),
         ) {
-            let registered = self.api.register(&node_id, &token).await?;
+            let registered = self
+                .api
+                .register(&node_id, &token, self.cfg.runtime_kind, &self.java_majors)
+                .await?;
             self.api.set_credential(Some(registered.credential.clone()));
             {
                 let state = self.store.state_mut();
@@ -336,6 +374,8 @@ impl Agent {
                 &self.cfg.hostname,
                 &self.cfg.agent_version,
                 self.cfg.reported_address.as_deref(),
+                self.cfg.runtime_kind,
+                &self.java_majors,
             )
             .await?;
         info!(

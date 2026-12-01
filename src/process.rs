@@ -207,7 +207,15 @@ fn validate_argv(command: &[String], native_binary: bool) -> Result<()> {
 ///
 /// Katalogerna är versionskvalificerade (`temurin-21-amd64-<build>`), så en
 /// pågående server behåller sin JRE när en ny patchversion installeras.
-pub fn resolve_java(runtime_dir: &Path, major: u32) -> Option<PathBuf> {
+pub fn resolve_java(runtime_dir: &Path, java_home: Option<&Path>, major: u32) -> Option<PathBuf> {
+    // En uttalad `CRAFTPILOT_JAVA_HOME` används bara när versionen är exakt
+    // den servern kräver — aldrig som en gissning.
+    if let Some(home) = java_home {
+        if crate::java::java_major_of(home) == Some(major) {
+            return Some(crate::java::java_binary(home));
+        }
+    }
+
     let prefix = format!("temurin-{major}-");
     let entries = std::fs::read_dir(runtime_dir).ok()?;
     let mut candidates: Vec<PathBuf> = entries
@@ -282,14 +290,17 @@ struct Running {
 pub struct ProcessManager {
     inner: Mutex<HashMap<String, Running>>,
     runtime_dir: PathBuf,
+    /// `CRAFTPILOT_JAVA_HOME`: används bara när versionen matchar exakt.
+    java_home: Option<PathBuf>,
     stop_grace: Duration,
 }
 
 impl ProcessManager {
-    pub fn new(runtime_dir: PathBuf, stop_grace: Duration) -> Self {
+    pub fn new(runtime_dir: PathBuf, java_home: Option<PathBuf>, stop_grace: Duration) -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
             runtime_dir,
+            java_home,
             stop_grace,
         }
     }
@@ -317,7 +328,7 @@ impl ProcessManager {
             candidate
         } else {
             let major = spec.java_major.expect("validated: icke-nativ har en JRE");
-            resolve_java(&self.runtime_dir, major).ok_or_else(|| {
+            resolve_java(&self.runtime_dir, self.java_home.as_deref(), major).ok_or_else(|| {
                 AgentError::Runtime(format!("this node has no Java {major} runtime"))
             })?
         };
@@ -356,7 +367,7 @@ impl ProcessManager {
             }
         }
         if let Some(major) = spec.java_major {
-            if let Some(java) = resolve_java(&self.runtime_dir, major) {
+            if let Some(java) = resolve_java(&self.runtime_dir, self.java_home.as_deref(), major) {
                 if let Some(home) = java.parent().and_then(Path::parent) {
                     command.env("JAVA_HOME", home);
                 }
@@ -1149,7 +1160,7 @@ mod tests {
         })))
         .expect("valid payload");
 
-        let manager = ProcessManager::new(dir.clone(), Duration::from_secs(2));
+        let manager = ProcessManager::new(dir.clone(), None, Duration::from_secs(2));
         let program = std::env::var_os("SystemRoot")
             .map(|root| PathBuf::from(root).join("System32").join("ping.exe"))
             .expect("SystemRoot");
@@ -1219,7 +1230,7 @@ mod tests {
         })))
         .expect("valid payload");
 
-        let manager = ProcessManager::new(dir.clone(), Duration::from_secs(1));
+        let manager = ProcessManager::new(dir.clone(), None, Duration::from_secs(1));
         let program = std::env::var_os("SystemRoot")
             .map(|root| PathBuf::from(root).join("System32").join("ping.exe"))
             .expect("SystemRoot");
