@@ -10,6 +10,7 @@ use tracing::{debug, info, warn};
 
 use crate::api::MasterClient;
 use crate::config::Config;
+use crate::config::RuntimeKind;
 use crate::docker::Docker;
 use crate::error::{AgentError, Result};
 use crate::file_tree::{FileTreeIndex, SYNC_BATCH};
@@ -79,6 +80,15 @@ pub struct Agent {
     store: StateStore,
     api: MasterClient,
     docker: Docker,
+    /// Servrar som körs som barnprocesser (native-läge, se
+    /// docs/RUNTIME-NODE-PROCESS.md i mastern). Tom i containerläget.
+    processes: crate::process::ProcessManager,
+    /// JRE-installationen. Bara en process-nod använder den, men fältet finns
+    /// alltid så `capabilities()` inte behöver grenas.
+    java: crate::java::JavaRuntime,
+    /// JRE-huvudversionerna som faktiskt fungerar på noden. Rapporteras vid
+    /// anmälan, inte i hjärtat — mastern placerar efter det.
+    java_majors: Vec<u32>,
     snapshot: Snapshotter,
     files: Files,
     file_tree: Arc<FileTreeIndex>,
@@ -154,11 +164,23 @@ impl Agent {
             cfg.state_dir.clone(),
             cfg.data_gid,
         );
+        let processes = crate::process::ProcessManager::new(
+            cfg.state_dir.join("runtime").join("jre"),
+            cfg.java_home.clone(),
+            std::time::Duration::from_secs(cfg.stop_grace_seconds.max(1)),
+        );
+        let java = crate::java::JavaRuntime::new(
+            cfg.state_dir.join("runtime").join("jre"),
+            cfg.java_home.clone(),
+        );
         Ok(Self {
             cfg,
             store,
             api,
             docker,
+            processes,
+            java,
+            java_majors: Vec::new(),
             snapshot,
             files,
             file_tree,
@@ -183,9 +205,34 @@ impl Agent {
     pub async fn run(mut self) -> Result<()> {
         self.remove_disabled_sftp().await;
         self.remove_disabled_tunnel()?;
+        self.install_java().await;
         self.file_tree.start();
         self.start_session().await?;
-        self.main_loop().await
+        let result = self.main_loop().await;
+        // Job Objectets kill-on-close täcker en kraschad agent; en vanlig
+        // avstängning ska ändå städa innan processen avslutas.
+        self.processes.shutdown().await;
+        result
+    }
+
+    /// JRE:n måste finnas innan agenten anmäler sig. Mastern placerar bara en
+    /// server på en nod som redan annonserar rätt Java, så en JRE som hämtas
+    /// först vid START är en återvändsgränd: ingen `java_versions`, inget
+    /// START-kommando. En misslyckad nedladdning stoppar inte agenten — den
+    /// anmäler sig med de versioner som finns, och panelen säger att noden
+    /// saknar Java i stället för att skapa en server som inte kan starta.
+    async fn install_java(&mut self) {
+        if self.cfg.runtime_kind != RuntimeKind::Process {
+            return;
+        }
+
+        let majors = self.java.ensure(crate::java::INSTALL_BEFORE_ENROLL).await;
+        info!(
+            java_versions = ?majors,
+            runtime = %self.java.runtime_root().display(),
+            "java runtimes available"
+        );
+        self.java_majors = majors;
     }
 
     /// SFTP kan ha varit påslaget tidigare. Containern kör med restart-policy,
@@ -255,7 +302,10 @@ impl Agent {
             self.cfg.node_id.clone(),
             self.cfg.registration_token.clone(),
         ) {
-            let registered = self.api.register(&node_id, &token).await?;
+            let registered = self
+                .api
+                .register(&node_id, &token, self.cfg.runtime_kind, &self.java_majors)
+                .await?;
             self.api.set_credential(Some(registered.credential.clone()));
             {
                 let state = self.store.state_mut();
@@ -324,6 +374,8 @@ impl Agent {
                 &self.cfg.hostname,
                 &self.cfg.agent_version,
                 self.cfg.reported_address.as_deref(),
+                self.cfg.runtime_kind,
+                &self.java_majors,
             )
             .await?;
         info!(
@@ -638,16 +690,27 @@ impl Agent {
 
         for id in servers {
             let since = self.store.log_cursor(&id).map(str::to_string);
+            // En native server har ingen containerlogg: raderna kommer ur
+            // processens egen ringbuffert, med sekvensen som cursor. Annars
+            // går vägen via `docker logs` som förut. Spelarräkningen för en
+            // process kommer från ping, inte från join/leave-rader här.
             let (logs, cursor) = match self
-                .reporter
-                .new_logs(&self.docker, &id, since.as_deref())
+                .processes
+                .new_lines(&id, log_sequence(since.as_deref()))
                 .await
             {
-                Ok(batch) => batch,
-                Err(err) => {
-                    debug!(server_id = %id, error = %err, "reading new console lines failed");
-                    continue;
-                }
+                Some((logs, cursor)) => (logs, Some(cursor.to_string())),
+                None => match self
+                    .reporter
+                    .new_logs(&self.docker, &id, since.as_deref())
+                    .await
+                {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        debug!(server_id = %id, error = %err, "reading new console lines failed");
+                        continue;
+                    }
+                },
             };
             if logs.is_empty() {
                 continue;
@@ -964,6 +1027,17 @@ impl Agent {
     /// som fallback. Migrationer använder samma väg så en källserver alltid
     /// stängs av städat innan datan arkiveras.
     async fn stop_server(&self, payload: &Value) -> Result<crate::docker::StopOutcome> {
+        // En server som körs som barnprocess har ingen container och inget
+        // RCON-fönster härifrån: stoppen går över processens stdin.
+        if let Ok(server_id) = crate::docker::server_id(payload) {
+            if self.processes.is_running(&server_id).await {
+                let outcome = self.processes.stop(payload).await?;
+                return Ok(crate::docker::StopOutcome {
+                    already_stopped: outcome.already_stopped,
+                });
+            }
+        }
+
         let settings = self.rcon_settings(payload);
         self.docker.stop(payload, settings.as_ref()).await
     }
@@ -971,7 +1045,30 @@ impl Agent {
     /// `cancel_start` avbryter en hängande STARTING. Mastern sätter CANCELLED
     /// först när acken bekräftar, så statusen speglar vad noden faktiskt gjorde.
     async fn cancel_start(&self, payload: &Value) -> Result<crate::docker::StopOutcome> {
+        if let Ok(server_id) = crate::docker::server_id(payload) {
+            if self.processes.is_running(&server_id).await {
+                let outcome = self.processes.stop(payload).await?;
+                return Ok(crate::docker::StopOutcome {
+                    already_stopped: outcome.already_stopped,
+                });
+            }
+        }
+
         self.docker.cancel_start(payload).await
+    }
+
+    /// Konsol: en process skriver till sin stdin, en container kör via
+    /// `docker exec`. Samma svarsform, så acken ser likadan ut.
+    async fn console_command(&self, payload: &Value) -> Result<String> {
+        let running = match crate::docker::server_id(payload) {
+            Ok(server_id) => self.processes.is_running(&server_id).await,
+            Err(_) => false,
+        };
+        if running {
+            self.processes.console(payload).await
+        } else {
+            self.docker.console(payload).await
+        }
     }
 
     /// `delete_server` tar bort serverns runtime-spår på noden: containern
@@ -1053,31 +1150,62 @@ impl Agent {
     async fn execute(&mut self, command: &Command) -> AckRequest {
         let (success, result_code, message, container_id) = match command.command_type.as_str() {
             "start" => {
-                let password = self.ensure_rcon_password(&command.payload);
-                match self
-                    .docker
-                    .start(&command.payload, password.as_deref())
-                    .await
-                {
-                    Ok(outcome) => (
-                        true,
-                        if outcome.already_running {
-                            "ALREADY_RUNNING"
-                        } else {
-                            "STARTED"
-                        }
-                        .to_string(),
-                        None,
-                        Some(outcome.container_id),
-                    ),
-                    Err(err) => {
-                        warn!(command_id = %command.id, error = %err, "start failed");
-                        (
-                            false,
-                            "RUNTIME_ERROR".to_string(),
-                            Some(ack_message(&err)),
+                // `process` i payloaden är masterns besked om att servern körs
+                // nativt. Ett container-block får aldrig tolkas som en process.
+                if command.payload.get("process").is_some() {
+                    let outcome = self
+                        .processes
+                        .start(&command.payload, &self.cfg.server_data_root)
+                        .await;
+                    match outcome {
+                        Ok(outcome) => (
+                            true,
+                            if outcome.already_running {
+                                "ALREADY_RUNNING"
+                            } else {
+                                "STARTED"
+                            }
+                            .to_string(),
                             None,
-                        )
+                            None,
+                        ),
+                        Err(err) => {
+                            warn!(command_id = %command.id, error = %err, "process start failed");
+                            (
+                                false,
+                                "RUNTIME_ERROR".to_string(),
+                                Some(ack_message(&err)),
+                                None,
+                            )
+                        }
+                    }
+                } else {
+                    let password = self.ensure_rcon_password(&command.payload);
+                    match self
+                        .docker
+                        .start(&command.payload, password.as_deref())
+                        .await
+                    {
+                        Ok(outcome) => (
+                            true,
+                            if outcome.already_running {
+                                "ALREADY_RUNNING"
+                            } else {
+                                "STARTED"
+                            }
+                            .to_string(),
+                            None,
+                            Some(outcome.container_id),
+                        ),
+                        Err(err) => {
+                            warn!(command_id = %command.id, error = %err, "start failed");
+                            (
+                                false,
+                                "RUNTIME_ERROR".to_string(),
+                                Some(ack_message(&err)),
+                                None,
+                            )
+                        }
                     }
                 }
             }
@@ -1105,7 +1233,7 @@ impl Agent {
                     )
                 }
             },
-            "console" => match self.docker.console(&command.payload).await {
+            "console" => match self.console_command(&command.payload).await {
                 Ok(raw) => (
                     true,
                     "CONSOLE_EXECUTED".to_string(),
@@ -1523,21 +1651,56 @@ impl Agent {
                 })
             });
             let since = self.store.log_cursor(id).map(str::to_string);
-            let sample = match self
-                .reporter
-                .sample(
-                    &self.docker,
-                    &self.cfg.server_data_root,
-                    id,
-                    since.as_deref(),
-                    artifact,
-                )
+            // En native server mäts ur sin egen process; containervägen svarar
+            // `None` och äger då rapporten precis som förut.
+            let sample = if let Some(process) = self
+                .processes
+                .sample(id, log_sequence(since.as_deref()))
                 .await
             {
-                Ok(sample) => sample,
-                Err(err) => {
-                    warn!(server_id = %id, error = %err, "sampling server telemetry failed");
-                    continue;
+                let players = if process.status == "ONLINE" {
+                    crate::ping::players_online("127.0.0.1", process.port).await
+                } else {
+                    None
+                };
+                let server_root = self.cfg.server_data_root.join(id);
+                let artifact_present = artifact.map(|artifact| {
+                    std::fs::metadata(server_root.join(artifact.jar))
+                        .map(|meta| meta.len() >= artifact.min_bytes)
+                        .unwrap_or(false)
+                });
+                crate::telemetry::Sample {
+                    status: process.status,
+                    cpu_percent: process.cpu_percent,
+                    memory_used_mb: process.memory_used_mb,
+                    memory_limit_mb: process.memory_limit_mb,
+                    uptime_seconds: process.uptime_seconds,
+                    players_online: players,
+                    players_max: None,
+                    disk_used_mb: None,
+                    network_rx_bytes: None,
+                    network_tx_bytes: None,
+                    artifact_present,
+                    logs: process.logs,
+                    cursor: Some(process.cursor.to_string()),
+                }
+            } else {
+                match self
+                    .reporter
+                    .sample(
+                        &self.docker,
+                        &self.cfg.server_data_root,
+                        id,
+                        since.as_deref(),
+                        artifact,
+                    )
+                    .await
+                {
+                    Ok(sample) => sample,
+                    Err(err) => {
+                        warn!(server_id = %id, error = %err, "sampling server telemetry failed");
+                        continue;
+                    }
                 }
             };
             if let Some(cursor) = sample.cursor.as_deref() {
@@ -1758,6 +1921,13 @@ fn needs_new_credential(err: &AgentError) -> bool {
     matches!(err, AgentError::Unauthorized)
 }
 
+/// Loggkursorn i state-filen är en tidsstämpel för en container och ett
+/// sekvensnummer för en process. Ett värde som inte är ett tal (en server som
+/// bytt körmiljö) läses som "från början" — bufferten är ändå bara 400 rader.
+fn log_sequence(cursor: Option<&str>) -> Option<u64> {
+    cursor?.parse().ok()
+}
+
 /// Får den snabba loggvägen köras? En väg som stängts av efter 404 provas
 /// igen efter `CONSOLE_PUSH_RETRY_SECONDS`, så en deploy inte lämnar noden på
 /// 10 s-rapporten till nästa omstart.
@@ -1862,8 +2032,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        console_push_allowed, deletable_server_data, insert_network_counters, needs_new_credential,
-        sha256_hex, unix_seconds, Agent, CONSOLE_PUSH_RETRY_SECONDS,
+        console_push_allowed, deletable_server_data, insert_network_counters, log_sequence,
+        needs_new_credential, sha256_hex, unix_seconds, Agent, CONSOLE_PUSH_RETRY_SECONDS,
     };
     use crate::config::Config;
     use crate::error::AgentError;
@@ -2230,6 +2400,14 @@ mod tests {
     /// En 404 stänger av den snabba konsolvägen i en minut — inte för all
     /// framtid. Utan omförsöket låg en nod kvar på 10 s-rapporten efter en
     /// deploy som tillfälligt svarade 404.
+    #[test]
+    fn the_console_cursor_of_a_process_is_a_sequence_number() {
+        assert_eq!(log_sequence(Some("12")), Some(12));
+        // En container-cursor är en tidsstämpel och läses som "från början".
+        assert_eq!(log_sequence(Some("2026-01-01T00:00:00Z")), None);
+        assert_eq!(log_sequence(None), None);
+    }
+
     #[test]
     fn the_fast_console_path_is_retried_after_a_404() {
         let now = Instant::now();

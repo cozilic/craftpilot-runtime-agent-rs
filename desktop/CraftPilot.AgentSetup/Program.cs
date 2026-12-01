@@ -102,6 +102,11 @@ app.MapGet("/i18n.js", (HttpContext context) =>
 app.MapGet("/api/status", async (AgentSetupService service, CancellationToken ct) =>
     Results.Ok(await service.GetStatusAsync(ct)));
 
+// Körläget: docker (standard) eller process utan Docker Desktop. Panelen
+// stoppar en körande agent innan den byter, så två agenter inte kör samtidigt.
+app.MapPost("/api/mode", async (RuntimeModeRequest request, AgentSetupService service, CancellationToken ct) =>
+    Results.Ok(await service.SetRuntimeModeAsync(request.Mode, ct)));
+
 app.MapGet("/api/logs", async (AgentSetupService service, CancellationToken ct) =>
     Results.Ok(new { logs = await service.GetLogsAsync(ct) }));
 
@@ -354,4 +359,6 @@ namespace CraftPilot.AgentSetup
     public sealed record SftpRequest(bool Enabled);
 
     public sealed record SettingsRequest(string? UpdateCheckInterval);
+
+    public sealed record RuntimeModeRequest(string? Mode);
 }

@@ -26,12 +26,17 @@ public sealed class AgentSetupService
     private string? _nodeName;
 
     private readonly PanelSettingsStore _settings;
+    // Processläget: agenten är en barnprocess som panelen äger, inte en container.
+    private readonly ProcessAgentRunner _processAgent = new();
 
     public AgentSetupService(SetupSession session, PanelSettingsStore settings)
     {
         _session = session;
         _settings = settings;
     }
+
+    /// <summary>Sant när panelen kör agenten som process i stället för container.</summary>
+    public bool IsProcessMode => RuntimeModes.IsProcess(_settings.Load().RuntimeMode);
 
     /// <summary>
     /// Sant när användaren stoppade agenten i panelen. Uppstartsvakten startar
@@ -54,6 +59,11 @@ public sealed class AgentSetupService
 
     public async Task<StatusResponse> GetStatusAsync(CancellationToken ct = default)
     {
+        if (IsProcessMode)
+        {
+            return await GetProcessStatusAsync(ct);
+        }
+
         var status = new StatusResponse
         {
             InstallDir = InstallDirectory,
@@ -74,53 +84,7 @@ public sealed class AgentSetupService
             dockerVersion: docker.Version,
             dockerError: docker.Error);
 
-        if (MasterUrl.TryNormalize(status.MasterUrl, out var master, out var masterError))
-        {
-            var stopwatch = Stopwatch.StartNew();
-            try
-            {
-                using var response = await Http.GetAsync($"{master}/api/health", ct);
-                status = CopyStatus(status, masterHttpStatus: (int)response.StatusCode);
-                var body = await response.Content.ReadAsStringAsync(ct);
-                var healthy = false;
-                string? version = null;
-
-                try
-                {
-                    using var document = JsonDocument.Parse(body);
-                    healthy = document.RootElement.TryGetProperty("status", out var statusValue) &&
-                        string.Equals(statusValue.GetString(), "ok", StringComparison.OrdinalIgnoreCase);
-                    if (document.RootElement.TryGetProperty("version", out var versionValue))
-                    {
-                        version = versionValue.GetString();
-                    }
-                }
-                catch (JsonException)
-                {
-                    // A reachable master with an unexpected body is still shown as red.
-                }
-
-                status = CopyStatus(
-                    status,
-                    masterOk: response.IsSuccessStatusCode && healthy,
-                    masterVersion: version,
-                    masterError: response.IsSuccessStatusCode && healthy ? null : $"HTTP {(int)response.StatusCode}");
-            }
-            catch (TaskCanceledException) when (!ct.IsCancellationRequested)
-            {
-                status = CopyStatus(status, masterError: "Tidsgränsen överskreds.");
-            }
-            catch (Exception ex)
-            {
-                status = CopyStatus(status, masterError: FirstLine(ex.Message));
-            }
-
-            status = CopyStatus(status, masterLatencyMs: stopwatch.ElapsedMilliseconds);
-        }
-        else
-        {
-            status = CopyStatus(status, masterError: masterError);
-        }
+        status = await ApplyMasterAsync(status, ct);
 
         if (docker.State == DockerStateClassifier.Ready)
         {
@@ -215,6 +179,181 @@ public sealed class AgentSetupService
         };
 
         return CopyStatus(status, servers: merged, stats: stats, nodeName: _nodeName);
+    }
+
+    /// <summary>
+    /// Status för en Docker-fri nod. Ingen Docker-kontroll görs: binärerna,
+    /// agentens logg och state är allt panelen behöver. JRE-steget, claim-koden
+    /// och tunneln läses ur loggen — agenten skriver dem där.
+    /// </summary>
+    private async Task<StatusResponse> GetProcessStatusAsync(CancellationToken ct)
+    {
+        var layout = ProcessLayout();
+        var log = await ReadProcessLogAsync(ct);
+        var parsed = ProcessAgentLog.Parse(log);
+        var running = _processAgent.IsRunning;
+        var saved = _settings.Load();
+
+        if (parsed.NodeName is not null)
+        {
+            _nodeName = parsed.NodeName;
+            if (!string.Equals(saved.NodeName, _nodeName, StringComparison.Ordinal))
+            {
+                _settings.SaveNodeName(_nodeName);
+            }
+        }
+        else
+        {
+            _nodeName ??= saved.NodeName;
+        }
+
+        var status = new StatusResponse
+        {
+            RuntimeMode = RuntimeModes.Process,
+            InstallDir = layout.InstallDirectory,
+            DataDir = layout.DataDirectory,
+            MasterUrl = MasterUrl.Default,
+            Installed = layout.IsReady,
+            StartupEnabled = StartupRegistration.IsEnabled,
+            Busy = _session.Busy,
+            AgentRunning = running,
+            EnrollmentCompleted = parsed.EnrollmentCompleted,
+            ClaimCode = parsed.ClaimCode,
+            NodeName = _nodeName,
+            // En processnod har ingen SFTPGo-container.
+            Sftp = new SftpStatus { Enabled = false },
+            Process = new ProcessStatus
+            {
+                AgentReady = layout.IsReady,
+                MissingExecutable = layout.MissingExecutable(),
+                JavaState = JavaStateFor(parsed, running),
+                JavaVersions = parsed.JavaMajors,
+                TunnelState = parsed.TunnelState,
+            },
+        };
+
+        status = await ApplyMasterAsync(status, ct);
+
+        // Samma lista som Docker-läget: kataloger utan container visas som
+        // "Inte startad", så en server syns innan den startats första gången.
+        var merged = ServerContainers.WithServerDirectories([], layout.DataDirectory);
+        var stats = _hostStats.Collect(layout.DataDirectory) with
+        {
+            ServersTotal = merged.Count,
+            ServersRunning = merged.Count(server => server.Running),
+            PlayersKnown = false,
+        };
+
+        return CopyStatus(status, servers: merged, stats: stats, nodeName: _nodeName);
+    }
+
+    private static string JavaStateFor(ProcessAgentLog log, bool agentRunning)
+    {
+        if (log.JavaMajors.Count > 0)
+        {
+            return JavaStates.Ready;
+        }
+
+        if (log.JavaFailed)
+        {
+            return JavaStates.Failed;
+        }
+
+        // Agenten hämtar JRE innan den anmäler sig, så utan rad i loggen pågår
+        // hämtningen fortfarande så länge processen lever.
+        return agentRunning ? JavaStates.Installing : JavaStates.Unknown;
+    }
+
+    /// <summary>
+    /// Masterns hälsa. Ligger i en egen metod eftersom båda lägena frågar samma
+    /// endpoint och fyller samma kort.
+    /// </summary>
+    private async Task<StatusResponse> ApplyMasterAsync(StatusResponse status, CancellationToken ct)
+    {
+        if (!MasterUrl.TryNormalize(status.MasterUrl, out var master, out var masterError))
+        {
+            return CopyStatus(status, masterError: masterError);
+        }
+
+        var stopwatch = Stopwatch.StartNew();
+        try
+        {
+            using var response = await Http.GetAsync($"{master}/api/health", ct);
+            status = CopyStatus(status, masterHttpStatus: (int)response.StatusCode);
+            var body = await response.Content.ReadAsStringAsync(ct);
+            var healthy = false;
+            string? version = null;
+
+            try
+            {
+                using var document = JsonDocument.Parse(body);
+                healthy = document.RootElement.TryGetProperty("status", out var statusValue) &&
+                    string.Equals(statusValue.GetString(), "ok", StringComparison.OrdinalIgnoreCase);
+                if (document.RootElement.TryGetProperty("version", out var versionValue))
+                {
+                    version = versionValue.GetString();
+                }
+            }
+            catch (JsonException)
+            {
+                // A reachable master with an unexpected body is still shown as red.
+            }
+
+            status = CopyStatus(
+                status,
+                masterOk: response.IsSuccessStatusCode && healthy,
+                masterVersion: version,
+                masterError: response.IsSuccessStatusCode && healthy ? null : $"HTTP {(int)response.StatusCode}");
+        }
+        catch (TaskCanceledException) when (!ct.IsCancellationRequested)
+        {
+            status = CopyStatus(status, masterError: "Tidsgränsen överskreds.");
+        }
+        catch (Exception ex)
+        {
+            status = CopyStatus(status, masterError: FirstLine(ex.Message));
+        }
+
+        return CopyStatus(status, masterLatencyMs: stopwatch.ElapsedMilliseconds);
+    }
+
+    private ProcessAgentLayout ProcessLayout() =>
+        ProcessAgentLayout.Create(InstallDirectory, ReadProcessDataDir());
+
+    private string ReadProcessDataDir()
+    {
+        var saved = _settings.Load().ProcessDataDirectory;
+        return string.IsNullOrWhiteSpace(saved) ? DefaultDataDirectory : saved;
+    }
+
+    /// <summary>
+    /// Agentens egen logg. Bara de sista 256 kB läses: statusfrågan går var
+    /// femte sekund och filen växer under agentens livstid.
+    /// </summary>
+    private async Task<string> ReadProcessLogAsync(CancellationToken ct)
+    {
+        var path = Path.Combine(InstallDirectory, ProcessAgentLayout.LogFileName);
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return string.Empty;
+            }
+
+            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            const int limit = 256 * 1024;
+            if (stream.Length > limit)
+            {
+                stream.Seek(-limit, SeekOrigin.End);
+            }
+
+            using var reader = new StreamReader(stream);
+            return await reader.ReadToEndAsync(ct);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return string.Empty;
+        }
     }
 
     /// <summary>
@@ -346,6 +485,13 @@ public sealed class AgentSetupService
     public Task<OperationResponse> SetSftpEnabledAsync(bool enabled, CancellationToken ct = default) =>
         RunOperationAsync((output, token) => SetSftpEnabledCoreAsync(enabled, output, token), ct);
 
+    /// <summary>
+    /// Sparar körläget. Panelen stoppar en körande agent innan bytet, så två
+    /// agenter aldrig kör samtidigt mot samma nod.
+    /// </summary>
+    public Task<OperationResponse> SetRuntimeModeAsync(string? mode, CancellationToken ct = default) =>
+        RunOperationAsync((output, token) => SetRuntimeModeCoreAsync(mode, output, token), ct);
+
     /// Kör en åtgärd med operation-lås, busy-flagga och Avbryt-stöd. Alla
     /// åtgärder går genom den här vägen, så panelen aldrig kan fastna i ett
     /// läge där en knapp är disabled utan motstycke.
@@ -393,6 +539,11 @@ public sealed class AgentSetupService
         StringBuilder output,
         CancellationToken ct)
     {
+        if (IsProcessMode)
+        {
+            return Fail("SFTP finns bara i Docker-läget: en processnod kör servrarna direkt utan SFTPGo.", output);
+        }
+
         if (!File.Exists(EnvPath))
         {
             return Fail("Agenten är inte installerad ännu.", output);
@@ -453,11 +604,157 @@ public sealed class AgentSetupService
         return new OperationResponse(true, output.ToString().Trim(), null, await GetStatusAsync(ct));
     }
 
+    private async Task<OperationResponse> SetRuntimeModeCoreAsync(
+        string? requested,
+        StringBuilder output,
+        CancellationToken ct)
+    {
+        var previous = RuntimeModes.Normalize(_settings.Load().RuntimeMode);
+        var mode = RuntimeModes.Normalize(requested);
+        _settings.SaveRuntimeMode(mode);
+
+        output.AppendLine(mode == RuntimeModes.Process
+            ? "Körläget är nu process: panelen startar agenten direkt på datorn."
+            : "Körläget är nu Docker: panelen startar agenten som container.");
+
+        if (!string.Equals(previous, mode, StringComparison.Ordinal))
+        {
+            output.AppendLine("En agent som redan kör i det andra läget påverkas inte — stoppa den innan du startar den nya.");
+        }
+
+        return new OperationResponse(true, output.ToString().Trim(), null, await GetStatusAsync(ct));
+    }
+
+    /// <summary>
+    /// Installation i processläget: panelen har redan binärerna lokalt, så det
+    /// som görs är att spara serverdatamappen och starta agenten. JRE:n hämtar
+    /// agenten själv innan den anmäler sig.
+    /// </summary>
+    private async Task<OperationResponse> InstallProcessCoreAsync(
+        InstallRequest request,
+        StringBuilder output,
+        CancellationToken ct)
+    {
+        if (!MasterUrl.TryNormalize(request.MasterUrl ?? MasterUrl.Default, out var master, out var error))
+        {
+            return Fail(error, output);
+        }
+
+        string dataDirectory;
+        try
+        {
+            dataDirectory = Path.GetFullPath(
+                string.IsNullOrWhiteSpace(request.DataDir) ? DefaultDataDirectory : request.DataDir.Trim());
+            Directory.CreateDirectory(InstallDirectory);
+            Directory.CreateDirectory(dataDirectory);
+        }
+        catch (Exception ex)
+        {
+            return Fail($"Kunde inte skapa katalogerna: {ex.Message}", output);
+        }
+
+        var layout = ProcessAgentLayout.Create(InstallDirectory, dataDirectory);
+        if (layout.MissingExecutable() is { } missing)
+        {
+            return Fail(
+                $"Filen saknas: {missing}. Panelen startar {ProcessAgentLayout.AgentExecutableName} och " +
+                $"{ProcessAgentLayout.FrpcExecutableName} när de ligger i {layout.InstallDirectory}.",
+                output);
+        }
+
+        _settings.SaveProcessDataDirectory(dataDirectory);
+
+        output.AppendLine($"Master: {master}");
+        output.AppendLine($"Serverdata: {dataDirectory}");
+        output.AppendLine("Tunnel: på som standard (mastern kan stänga av den för noden)");
+        output.AppendLine();
+
+        var started = _processAgent.Start(layout, master);
+        if (!started.Ok)
+        {
+            return Fail(started.Error ?? "Kunde inte starta agenten.", output);
+        }
+
+        output.AppendLine($"Agenten kör som process (pid {started.ProcessId}).");
+        _settings.SaveAgentStoppedByUser(false);
+        await Task.Delay(TimeSpan.FromSeconds(1), ct);
+        return new OperationResponse(true, output.ToString().Trim(), null, await GetStatusAsync(ct));
+    }
+
+    private async Task<OperationResponse> StartProcessCoreAsync(StringBuilder output, CancellationToken ct)
+    {
+        var layout = ProcessLayout();
+        if (layout.MissingExecutable() is { } missing)
+        {
+            return Fail($"Filen saknas: {missing}.", output);
+        }
+
+        var started = _processAgent.Start(layout);
+        if (!started.Ok)
+        {
+            return Fail(started.Error ?? "Kunde inte starta agenten.", output);
+        }
+
+        output.AppendLine($"Agenten kör som process (pid {started.ProcessId}).");
+        _settings.SaveAgentStoppedByUser(false);
+        await Task.Delay(TimeSpan.FromSeconds(1), ct);
+        return new OperationResponse(true, output.ToString().Trim(), null, await GetStatusAsync(ct));
+    }
+
+    private async Task<OperationResponse> StopProcessCoreAsync(StringBuilder output, CancellationToken ct)
+    {
+        var stopped = _processAgent.Stop();
+        MarkAgentStopped();
+        output.AppendLine(stopped ? "Agenten är stoppad." : "Agenten kunde inte stoppas.");
+
+        return stopped
+            ? new OperationResponse(true, output.ToString().Trim(), null, await GetStatusAsync(ct))
+            : Fail("Kunde inte stoppa agenten.", output);
+    }
+
+    /// <summary>
+    /// Tar bort agenten ur drift: processen stoppas och loggen rensas. Binärerna
+    /// och agentens state lämnas kvar — state innehåller nodens credential, och
+    /// en ny installation ska kunna återanvända den precis som Docker-läget gör.
+    /// </summary>
+    private async Task<OperationResponse> RemoveProcessCoreAsync(StringBuilder output, CancellationToken ct)
+    {
+        _processAgent.Stop();
+        _settings.SaveAgentStoppedByUser(false);
+
+        var logPath = Path.Combine(InstallDirectory, ProcessAgentLayout.LogFileName);
+        try
+        {
+            if (File.Exists(logPath))
+            {
+                File.Delete(logPath);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return Fail($"Kunde inte ta bort loggen: {ex.Message}", output);
+        }
+
+        output.AppendLine("Agenten är stoppad och loggen rensad. Binärerna och agentens state ligger kvar i installationsmappen.");
+        return new OperationResponse(true, output.ToString().Trim(), null, await GetStatusAsync(ct));
+    }
+
+    private async Task<OperationResponse> RestartProcessCoreAsync(StringBuilder output, CancellationToken ct)
+    {
+        _processAgent.Stop();
+        return await StartProcessCoreAsync(output, ct);
+    }
+
     private async Task<OperationResponse> InstallCoreAsync(
         InstallRequest request,
         StringBuilder output,
         CancellationToken ct)
     {
+        if (IsProcessMode)
+        {
+            return await InstallProcessCoreAsync(request, output, ct);
+        }
+
         if (!MasterUrl.TryNormalize(request.MasterUrl ?? MasterUrl.Default, out var master, out var error))
         {
             return Fail(error, output);
@@ -542,6 +839,11 @@ public sealed class AgentSetupService
         StringBuilder output,
         CancellationToken ct)
     {
+        if (IsProcessMode)
+        {
+            return await StartProcessCoreAsync(output, ct);
+        }
+
         if (!File.Exists(ComposePath) || !File.Exists(EnvPath))
         {
             return Fail("Agenten är inte installerad ännu.", output);
@@ -567,6 +869,11 @@ public sealed class AgentSetupService
 
     private async Task<OperationResponse> UpdateCoreAsync(StringBuilder output, CancellationToken ct)
     {
+        if (IsProcessMode)
+        {
+            return Fail("Processläget har ingen agentimage att hämta. Panelen uppdaterar agenten tillsammans med panelen.", output);
+        }
+
         if (!File.Exists(ComposePath) || !File.Exists(EnvPath))
         {
             return Fail("Agenten är inte installerad ännu.", output);
@@ -607,6 +914,11 @@ public sealed class AgentSetupService
 
     private async Task<OperationResponse> PruneServersCoreAsync(StringBuilder output, CancellationToken ct)
     {
+        if (IsProcessMode)
+        {
+            return Fail("Processläget har inga servercontainrar att rensa.", output);
+        }
+
         var docker = await CheckDockerAsync(ct);
         if (docker.State != DockerStateClassifier.Ready)
         {
@@ -697,6 +1009,11 @@ public sealed class AgentSetupService
 
     private async Task<OperationResponse> RestartAgentCoreAsync(StringBuilder output, CancellationToken ct)
     {
+        if (IsProcessMode)
+        {
+            return await RestartProcessCoreAsync(output, ct);
+        }
+
         var docker = await CheckDockerAsync(ct);
         if (docker.State != DockerStateClassifier.Ready)
         {
@@ -748,6 +1065,11 @@ public sealed class AgentSetupService
         StringBuilder output,
         CancellationToken ct)
     {
+        if (IsProcessMode)
+        {
+            return Fail("Servern startas om från panelen; processläget har inga containrar.", output);
+        }
+
         if (!Guid.TryParse(serverId, out var id))
         {
             return Fail("Server-id:t är ogiltigt.", output);
@@ -797,6 +1119,11 @@ public sealed class AgentSetupService
 
     private async Task<OperationResponse> StopCoreAsync(StringBuilder output, CancellationToken ct)
     {
+        if (IsProcessMode)
+        {
+            return await StopProcessCoreAsync(output, ct);
+        }
+
         var docker = await CheckDockerAsync(ct);
         if (docker.State != DockerStateClassifier.Ready)
         {
@@ -820,12 +1147,17 @@ public sealed class AgentSetupService
             return Fail("Kunde inte ta bort agentcontainern.", output);
         }
 
-        _settings.SaveAgentStoppedByUser(true);
+        MarkAgentStopped();
         return new OperationResponse(true, output.ToString().Trim(), null, await GetStatusAsync(ct));
     }
 
     private async Task<OperationResponse> RemoveCoreAsync(StringBuilder output, CancellationToken ct)
     {
+        if (IsProcessMode)
+        {
+            return await RemoveProcessCoreAsync(output, ct);
+        }
+
         var docker = await CheckDockerAsync(ct);
         if (docker.State != DockerStateClassifier.Ready)
         {
@@ -950,6 +1282,11 @@ public sealed class AgentSetupService
 
     public async Task<string> GetLogsAsync(CancellationToken ct = default)
     {
+        if (IsProcessMode)
+        {
+            return ClaimCodeParser.StripAnsi(await ReadProcessLogAsync(ct)).Trim();
+        }
+
         if (!File.Exists(ComposePath) || !File.Exists(EnvPath))
         {
             return string.Empty;
@@ -972,15 +1309,18 @@ public sealed class AgentSetupService
     {
         var status = await GetStatusAsync(ct);
         var log = await GetLogsAsync(ct);
-        var composeVersion = await RunAsync(
-            "docker",
-            ["compose", "version", "--short"],
-            TimeSpan.FromSeconds(5),
-            null,
-            ct);
+        var process = IsProcessMode;
+        var composeVersion = process
+            ? new ProcessResult(-1, string.Empty, string.Empty)
+            : await RunAsync(
+                "docker",
+                ["compose", "version", "--short"],
+                TimeSpan.FromSeconds(5),
+                null,
+                ct);
 
         ProcessResult? ps = null;
-        if (File.Exists(ComposePath) && File.Exists(EnvPath))
+        if (!process && File.Exists(ComposePath) && File.Exists(EnvPath))
         {
             ps = await ComposeAsync(["ps"], TimeSpan.FromSeconds(15), ct);
         }
@@ -1208,6 +1548,13 @@ public sealed class AgentSetupService
         }
     }
 
+    /// <summary>
+    /// Markerar att användaren stoppade agenten med flit. Båda lärerna har ett
+    /// lyckat stopp var, så markeringen sätts på ett ställe och uppstartsvakten
+    /// ser samma sak oavsett läge.
+    /// </summary>
+    private void MarkAgentStopped() => _settings.SaveAgentStoppedByUser(true);
+
     private static OperationResponse Fail(string error, StringBuilder output) =>
         new(false, output.ToString().Trim(), error, null);
 
@@ -1240,7 +1587,9 @@ public sealed class AgentSetupService
         string? nodeName = null,
         HostStats? stats = null,
         IReadOnlyList<ServerContainer>? servers = null,
-        SftpStatus? sftp = null) =>
+        SftpStatus? sftp = null,
+        string? runtimeMode = null,
+        ProcessStatus? process = null) =>
         new()
         {
             DockerOk = dockerOk ?? source.DockerOk,
@@ -1271,6 +1620,8 @@ public sealed class AgentSetupService
             Stats = stats ?? source.Stats,
             Servers = servers ?? source.Servers,
             Sftp = sftp ?? source.Sftp,
+            RuntimeMode = runtimeMode ?? source.RuntimeMode,
+            Process = process ?? source.Process,
         };
 
     private sealed record DockerCheck(string State, string? Version, string? Error, bool DesktopInstalled);

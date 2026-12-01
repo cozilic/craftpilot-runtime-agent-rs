@@ -44,6 +44,31 @@ public sealed class StatusResponse
 
     /// <summary>SFTPGo-tjänsten agenten startar: porten som faktiskt används och om den svarar.</summary>
     public SftpStatus Sftp { get; init; } = new();
+
+    /// <summary>Läget panelen kör agenten i: <c>docker</c> (standard) eller <c>process</c>.</summary>
+    public string RuntimeMode { get; init; } = RuntimeModes.Docker;
+
+    /// <summary>JRE-, claim- och tunnelläget i processläget; null i Docker-läget.</summary>
+    public ProcessStatus? Process { get; init; }
+}
+
+/// <summary>
+/// Det processläget visar utöver den gemensamma statusen: om binärerna finns,
+/// vilka JRE:er agenten installerat och om tunneln är igång. Allt läses lokalt
+/// ur agentens logg och state — panelen frågar inte mastern.
+/// </summary>
+public sealed record ProcessStatus
+{
+    public bool AgentReady { get; init; }
+
+    /// <summary>Filen som saknas när agenten inte kan startas, annars null.</summary>
+    public string? MissingExecutable { get; init; }
+
+    public string JavaState { get; init; } = JavaStates.Unknown;
+
+    public IReadOnlyList<int> JavaVersions { get; init; } = [];
+
+    public string TunnelState { get; init; } = TunnelStates.Unknown;
 }
 
 /// <summary>

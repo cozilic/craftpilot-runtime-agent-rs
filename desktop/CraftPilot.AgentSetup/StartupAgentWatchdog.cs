@@ -50,7 +50,15 @@ public readonly record struct StartupAgentObservation(
     TimeSpan Elapsed,
     TimeSpan SinceStartAttempt,
     TimeSpan DockerGrace,
-    TimeSpan AgentGrace);
+    TimeSpan AgentGrace)
+{
+    /// <summary>
+    /// Processläget startar agenten direkt och behöver ingen Docker Desktop;
+    /// då finns ingen motor att vänta på. Default är Docker, så en äldre
+    /// anropare beter sig som förut.
+    /// </summary>
+    public bool RequiresDocker { get; init; } = true;
+}
 
 /// <summary>
 /// Besluten är rena och testbara: inget startas förrän Docker är redo, ingen
@@ -72,7 +80,7 @@ public static class StartupAgentPolicy
             return StartupAgentAction.Wait;
         }
 
-        if (!observation.DockerOk)
+        if (!observation.DockerOk && observation.RequiresDocker)
         {
             return observation.Elapsed < observation.DockerGrace
                 ? StartupAgentAction.Wait
@@ -169,7 +177,10 @@ public sealed class StartupAgentWatchdog
                 Elapsed: _clock() - startedAt,
                 SinceStartAttempt: startAttemptAt is { } attemptAt ? _clock() - attemptAt : TimeSpan.Zero,
                 DockerGrace: _dockerGrace,
-                AgentGrace: _agentGrace));
+                AgentGrace: _agentGrace)
+            {
+                RequiresDocker = !RuntimeModes.IsProcess(status.RuntimeMode),
+            });
 
             switch (action)
             {

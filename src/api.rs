@@ -7,6 +7,7 @@ use serde_json::Value;
 use url::Url;
 
 use crate::build_info::AGENT_VERSION;
+use crate::config::RuntimeKind;
 use crate::error::{AgentError, Result};
 use crate::model::{
     AckRequest, ClaimResponse, EnrollmentCreated, EnrollmentPoll, HeartbeatResponse,
@@ -152,11 +153,14 @@ impl MasterClient {
         hostname: &str,
         agent_version: &str,
         reported_address: Option<&str>,
+        runtime_kind: RuntimeKind,
+        java_versions: &[u32],
     ) -> Result<EnrollmentCreated> {
         let mut body = serde_json::json!({
             "hostname": hostname,
             "agent_version": agent_version,
         });
+        insert_runtime_kind(&mut body, runtime_kind, java_versions);
         // Agentens egen adress (2026-11-16): panelen föreslår den i
         // claim-formuläret i stället för att gissa `host.docker.internal`.
         // Utelämnas helt när den inte kunde avgöras, så body:n är oförändrad
@@ -222,11 +226,14 @@ impl MasterClient {
         &self,
         node_id: &str,
         registration_token: &str,
+        runtime_kind: RuntimeKind,
+        java_versions: &[u32],
     ) -> Result<RegisterResponse> {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "registration_token": registration_token,
             "agent_version": AGENT_VERSION,
         });
+        insert_runtime_kind(&mut body, runtime_kind, java_versions);
         self.request(
             Method::POST,
             &format!("api/runtime/nodes/{node_id}/register"),
@@ -725,6 +732,20 @@ fn insert_capabilities(body: &mut Value, capabilities: &NodeCapabilities) {
     if capabilities.tunnel_token_missing {
         body["tunnel_token_missing"] = serde_json::json!(true);
     }
+}
+
+/// Nodtypen och de JRE-versioner som **faktiskt** finns lokalt. En
+/// container-nod utelämnar båda fälten, så body:n är oförändrad för den och
+/// masterns default (`docker`) gäller. En process-nod med tom lista är ett
+/// giltigt svar: mastern lovar då ingenting och placerar ingen server som
+/// kräver Java.
+fn insert_runtime_kind(body: &mut Value, runtime_kind: RuntimeKind, java_versions: &[u32]) {
+    if runtime_kind != RuntimeKind::Process {
+        return;
+    }
+
+    body["runtime_kind"] = serde_json::json!(runtime_kind.as_str());
+    body["java_versions"] = serde_json::json!(java_versions);
 }
 
 /// Masterns felkod för en anmälan som en sysadmin har avvisat. Den ska

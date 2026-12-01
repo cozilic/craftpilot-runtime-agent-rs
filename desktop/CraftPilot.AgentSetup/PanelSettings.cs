@@ -65,6 +65,19 @@ public sealed class PanelSettingsStore
         /// </summary>
         public string? NodeName { get; init; }
 
+        /// <summary>
+        /// Läget panelen kör agenten i. Före valet fanns bara Docker, så ett
+        /// saknat värde blir <c>docker</c> och en uppgradering ändrar inget.
+        /// </summary>
+        public string RuntimeMode { get; init; } = RuntimeModes.Docker;
+
+        /// <summary>
+        /// Serverdatamappen i processläget. Docker-läget har sin i .env.desktop;
+        /// processläget startar agenten direkt och äger ingen env-fil, så valet
+        /// sparas här i stället.
+        /// </summary>
+        public string? ProcessDataDirectory { get; init; }
+
         public static Snapshot Default { get; } =
             new(UpdateCheckIntervals.Daily, null, null, null);
     }
@@ -143,6 +156,33 @@ public sealed class PanelSettingsStore
         }
     }
 
+    /// <summary>Sparar körläget (docker/process) och returnerar hela läget.</summary>
+    public Snapshot SaveRuntimeMode(string? mode)
+    {
+        lock (_gate)
+        {
+            var snapshot = Read() with { RuntimeMode = RuntimeModes.Normalize(mode) };
+            Write(snapshot);
+            return snapshot;
+        }
+    }
+
+    /// <summary>Sparar serverdatamappen för processläget.</summary>
+    public Snapshot SaveProcessDataDirectory(string? directory)
+    {
+        lock (_gate)
+        {
+            var snapshot = Read() with
+            {
+                ProcessDataDirectory = string.IsNullOrWhiteSpace(directory)
+                    ? null
+                    : directory.Trim(),
+            };
+            Write(snapshot);
+            return snapshot;
+        }
+    }
+
     /// <summary>
     /// Sparar versionen som senast sågs, så panelen kan visa samma svar efter
     /// en omstart utan att fråga GitHub igen.
@@ -180,6 +220,7 @@ public sealed class PanelSettingsStore
             return stored with
             {
                 UpdateCheckInterval = UpdateCheckIntervals.Normalize(stored.UpdateCheckInterval),
+                RuntimeMode = RuntimeModes.Normalize(stored.RuntimeMode),
             };
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
