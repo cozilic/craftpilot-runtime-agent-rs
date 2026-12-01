@@ -83,7 +83,7 @@ function applyMode(mode) {
     }
   }
 
-  for (const id of ['java-card', 'tunnel-card', 'settings-process-hint']) {
+  for (const id of ['java-card', 'tunnel-card', 'settings-process-hint', 'agent-fetch']) {
     const node = $(id);
     if (node) {
       node.hidden = !process;
@@ -569,6 +569,10 @@ function updateCardActions() {
   $('agent-start').disabled = state.busy || !runtimeReady || !installed || agentRunning;
   $('agent-stop').disabled = state.busy || !runtimeReady || !installed || !agentRunning;
 
+  // Binärerna får bara bytas när agenten är stoppad: Windows låser exe-filen
+  // som körs, och panelens endpoint svarar med samma regel.
+  $('agent-fetch').disabled = state.busy || agentRunning;
+
   // SFTP ägs av agenten: stopp = flaggan av (containern tas bort, volymerna
   // ligger kvar), start = flaggan på igen. Agenten måste läsa om flaggan, så
   // knapparna kräver att den kör — annars skulle de starta en stoppad agent.
@@ -796,9 +800,9 @@ function appendLog(message) {
 }
 
 function applyControls() {
-  // Processläget kräver ingen Docker Desktop: agentens binärer är det enda
-  // som behöver finnas.
-  const runtimeReady = isProcessMode() ? true : state.dockerReady;
+  // Processläget kräver ingen Docker Desktop, men väl agentens binärer:
+  // innan de hämtats kan varken installera eller starta göra något.
+  const runtimeReady = isProcessMode() ? state.installed : state.dockerReady;
   const canInstall = runtimeReady && !state.busy;
   const canManage = state.installed && runtimeReady && !state.busy;
 
@@ -1212,6 +1216,12 @@ function install() {
 
 $('install').addEventListener('click', install);
 $('install-panel').addEventListener('click', install);
+
+// Hämtar agentens binärer till processläget. Panelen verifierar dem mot
+// SHA256SUMS och lägger dem i installationsmappen; agenten måste vara stoppad.
+$('agent-fetch').addEventListener('click', () => {
+  runOperation('/api/process-binaries', {}, t('log.fetchBinariesLabel'));
+});
 
 // Startar ett installerat men stoppat Docker Desktop. Panelen startar bara
 // filen i Dockers vanliga mappar och låter Docker sköta resten.

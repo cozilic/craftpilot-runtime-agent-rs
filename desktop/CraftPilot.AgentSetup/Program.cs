@@ -107,6 +107,12 @@ app.MapGet("/api/status", async (AgentSetupService service, CancellationToken ct
 app.MapPost("/api/mode", async (RuntimeModeRequest request, AgentSetupService service, CancellationToken ct) =>
     Results.Ok(await service.SetRuntimeModeAsync(request.Mode, ct)));
 
+// Hämtar craftpilot-agent.exe och frpc.exe från senaste releasen, verifierar
+// dem mot SHA256SUMS och lägger dem i installationsmappen. Bara processläget
+// behöver dem, och agenten måste vara stoppad medan filerna byts.
+app.MapPost("/api/process-binaries", async (AgentSetupService service, CancellationToken ct) =>
+    Results.Ok(await service.FetchProcessBinariesAsync(ct)));
+
 app.MapGet("/api/logs", async (AgentSetupService service, CancellationToken ct) =>
     Results.Ok(new { logs = await service.GetLogsAsync(ct) }));
 
