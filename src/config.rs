@@ -256,10 +256,15 @@ impl Config {
             "/var/lib/craftpilot-agent",
         ));
         let tunnel_enabled = parse_enabled_flag("CRAFTPILOT_TUNNEL", true)?;
+        // Sökvägen går direkt till `Command::new`, aldrig genom ett shell, så
+        // ett mellanslag är ofarligt. Det måste vara tillåtet: en vanlig
+        // Windows-användare har nästan alltid ett mellanslag i
+        // `%LOCALAPPDATA%` (C:\Users\First Last\...), och panelens
+        // processläge lägger frpc.exe där (2026-12-01).
         let frpc_bin = env_or("CRAFTPILOT_FRPC_BIN", "frpc");
-        if frpc_bin.is_empty() || frpc_bin.chars().any(char::is_whitespace) {
+        if frpc_bin.trim().is_empty() || frpc_bin.contains('\0') {
             return Err(AgentError::Config(
-                "CRAFTPILOT_FRPC_BIN must be a binary path without whitespace".into(),
+                "CRAFTPILOT_FRPC_BIN must be a binary path".into(),
             ));
         }
         let tunnel_local_host = match std::env::var("CRAFTPILOT_TUNNEL_LOCAL_HOST") {
