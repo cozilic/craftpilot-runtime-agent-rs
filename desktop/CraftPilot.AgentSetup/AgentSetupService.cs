@@ -28,6 +28,9 @@ public sealed class AgentSetupService
     private readonly PanelSettingsStore _settings;
     // Processläget: agenten är en barnprocess som panelen äger, inte en container.
     private readonly ProcessAgentRunner _processAgent = new();
+    // Binärerna panelen startar i processläget. De hämtas från releasen och
+    // verifieras mot SHA256SUMS innan de hamnar i installationsmappen.
+    private readonly ProcessAgentInstaller _binaries = new();
 
     public AgentSetupService(SetupSession session, PanelSettingsStore settings)
     {
@@ -492,6 +495,14 @@ public sealed class AgentSetupService
     public Task<OperationResponse> SetRuntimeModeAsync(string? mode, CancellationToken ct = default) =>
         RunOperationAsync((output, token) => SetRuntimeModeCoreAsync(mode, output, token), ct);
 
+    /// <summary>
+    /// Hämtar agentens binärer från senaste releasen och lägger dem i
+    /// installationsmappen. Kräver processläget och en stoppad agent: Windows
+    /// låser en exe som körs, och en pågående agent ska inte bytas under fötterna.
+    /// </summary>
+    public Task<OperationResponse> FetchProcessBinariesAsync(CancellationToken ct = default) =>
+        RunOperationAsync(FetchProcessBinariesCoreAsync, ct);
+
     /// Kör en åtgärd med operation-lås, busy-flagga och Avbryt-stöd. Alla
     /// åtgärder går genom den här vägen, så panelen aldrig kan fastna i ett
     /// läge där en knapp är disabled utan motstycke.
@@ -678,6 +689,40 @@ public sealed class AgentSetupService
         output.AppendLine($"Agenten kör som process (pid {started.ProcessId}).");
         _settings.SaveAgentStoppedByUser(false);
         await Task.Delay(TimeSpan.FromSeconds(1), ct);
+        return new OperationResponse(true, output.ToString().Trim(), null, await GetStatusAsync(ct));
+    }
+
+    /// <summary>
+    /// Nedladdningen sköts av <see cref="ProcessAgentInstaller"/>; här sitter
+    /// bara reglerna för när den får köra och hur svaret presenteras.
+    /// </summary>
+    private async Task<OperationResponse> FetchProcessBinariesCoreAsync(
+        StringBuilder output,
+        CancellationToken ct)
+    {
+        if (!IsProcessMode)
+        {
+            return Fail("Agentfilerna hör till processläget. Byt körläge först.", output);
+        }
+
+        if (_processAgent.IsRunning)
+        {
+            return Fail("Stoppa agenten först: Windows låser filen som körs.", output);
+        }
+
+        var layout = ProcessLayout();
+        var result = await _binaries.InstallAsync(layout.InstallDirectory, ct);
+        if (!string.IsNullOrWhiteSpace(result.Output))
+        {
+            output.AppendLine(result.Output);
+        }
+
+        if (!result.Ok)
+        {
+            return Fail(result.Error ?? "Kunde inte hämta agentfilerna.", output);
+        }
+
+        output.AppendLine($"Filerna ligger i {layout.InstallDirectory}.");
         return new OperationResponse(true, output.ToString().Trim(), null, await GetStatusAsync(ct));
     }
 

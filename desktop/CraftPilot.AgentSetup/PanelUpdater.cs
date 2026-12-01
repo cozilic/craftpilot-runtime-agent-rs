@@ -451,13 +451,15 @@ public sealed class PanelUpdater
         }
     }
 
-    private static bool IsGitHubReleaseUrl(string? value) =>
+    // Delas med ProcessAgentInstaller: bara det här repots release-filer får
+    // hämtas, oavsett vilken release-json som kom in.
+    internal static bool IsGitHubReleaseUrl(string? value) =>
         Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
         uri.Scheme == Uri.UriSchemeHttps &&
         string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase) &&
         uri.AbsolutePath.StartsWith(ReleasePathPrefix, StringComparison.Ordinal);
 
-    private static bool IsGitHubDownloadUrl(string? value) =>
+    internal static bool IsGitHubDownloadUrl(string? value) =>
         Uri.TryCreate(value, UriKind.Absolute, out var uri) &&
         uri.Scheme == Uri.UriSchemeHttps &&
         string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase) &&
