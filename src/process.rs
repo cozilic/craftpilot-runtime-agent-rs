@@ -15,6 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,6 +29,9 @@ use crate::error::{AgentError, Result};
 
 /// Samma fönster som rapporten tar emot (masterns `logs` max 400).
 pub const MAX_CONSOLE_LINES: usize = 400;
+
+/// En JVM kan skriva en godtyckligt lång rad; masterns `text` är kapad.
+const MAX_LOG_LINE_CHARS: usize = 4096;
 
 /// Högsta tillåtna argv i tecken. Masterns startkommandon ligger långt under.
 const MAX_ARGV_CHARS: usize = 4096;
@@ -249,6 +253,17 @@ pub struct ProcessSample {
     pub memory_limit_mb: Option<u64>,
     pub uptime_seconds: Option<u64>,
     pub logs: Vec<(String, String)>,
+    /// Sekvensen för den sista raden i `logs`, att spara som nästa `since`.
+    pub cursor: u64,
+}
+
+/// En konsolrad ur en pipe. Sekvensen är monoton per server och fungerar som
+/// loggkursor: masterns `since` är annars en tidsstämpel, men två rader kan
+/// skrivas samma sekund.
+struct ConsoleLine {
+    sequence: u64,
+    ts: String,
+    text: String,
 }
 
 struct Running {
@@ -260,7 +275,7 @@ struct Running {
     /// Senaste (kernel+user) processtid i 100 ns-enheter, för CPU-deltat.
     last_cpu_100ns: Option<u64>,
     last_sample_at: Option<Instant>,
-    console: Arc<StdMutex<VecDeque<(String, String)>>>,
+    console: Arc<StdMutex<VecDeque<ConsoleLine>>>,
 }
 
 /// Kör servrar som barnprocesser. En instans per agent.
@@ -370,8 +385,10 @@ impl ProcessManager {
 
         let stdin = child.stdin.take();
         let console = Arc::new(StdMutex::new(VecDeque::new()));
-        spawn_reader(child.stdout.take(), console.clone());
-        spawn_reader(child.stderr.take(), console.clone());
+        // 0 betyder "från början"; första raden får 1.
+        let sequence = Arc::new(AtomicU64::new(1));
+        spawn_reader(child.stdout.take(), console.clone(), sequence.clone());
+        spawn_reader(child.stderr.take(), console.clone(), sequence.clone());
 
         debug!(server_id = %spec.server_id, pid, "process started");
         self.inner.lock().await.insert(
@@ -461,9 +478,24 @@ impl ProcessManager {
         self.inner.lock().await.contains_key(server_id)
     }
 
+    /// Nya konsolrader till masterns snabba väg. Ringbufferten behålls: både
+    /// 1 s-posten och 10 s-rapporten läser ur samma fönster och cursorn avgör
+    /// vad som redan skickats, precis som `docker logs --since` i
+    /// containerläget. `None` när servern inte körs som en process.
+    pub async fn new_lines(
+        &self,
+        server_id: &str,
+        since: Option<u64>,
+    ) -> Option<(Vec<(String, String)>, u64)> {
+        let guard = self.inner.lock().await;
+        let running = guard.get(server_id)?;
+        let buffer = running.console.lock().ok()?;
+        Some(window_lines(&buffer, since))
+    }
+
     /// Ett prov för rapporten. `None` när servern inte körs som en process —
     /// då äger container-vägen rapporten.
-    pub async fn sample(&self, server_id: &str) -> Option<ProcessSample> {
+    pub async fn sample(&self, server_id: &str, since: Option<u64>) -> Option<ProcessSample> {
         let mut guard = self.inner.lock().await;
         let running = guard.get_mut(server_id)?;
 
@@ -509,12 +541,11 @@ impl ProcessManager {
         };
         let uptime_seconds = (status == "ONLINE").then(|| running.started_at.elapsed().as_secs());
 
-        let logs = running
+        let (logs, cursor) = running
             .console
             .lock()
-            .ok()
-            .map(|mut buffer| buffer.drain(..).collect::<Vec<_>>())
-            .unwrap_or_default();
+            .map(|buffer| window_lines(&buffer, since))
+            .unwrap_or_else(|_| (Vec::new(), since.unwrap_or(0)));
 
         Some(ProcessSample {
             status,
@@ -524,6 +555,7 @@ impl ProcessManager {
             memory_limit_mb,
             uptime_seconds,
             logs,
+            cursor,
         })
     }
 
@@ -557,7 +589,8 @@ fn port_is_free(port: u16) -> Result<()> {
 /// RFC 3339, samma form som masterns `logs.*.ts` validerar.
 fn spawn_reader(
     stream: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>,
-    console: Arc<StdMutex<VecDeque<(String, String)>>>,
+    console: Arc<StdMutex<VecDeque<ConsoleLine>>>,
+    sequence: Arc<AtomicU64>,
 ) {
     let Some(stream) = stream else { return };
     tokio::spawn(async move {
@@ -565,11 +598,19 @@ fn spawn_reader(
         loop {
             match lines.next_line().await {
                 Ok(Some(line)) => {
+                    let Some(text) = clean_line(&line) else {
+                        continue;
+                    };
                     if let Ok(mut buffer) = console.lock() {
                         if buffer.len() >= MAX_CONSOLE_LINES {
                             buffer.pop_front();
                         }
-                        buffer.push_back((rfc3339_now(), line));
+                        let sequence = sequence.fetch_add(1, Ordering::Relaxed);
+                        buffer.push_back(ConsoleLine {
+                            sequence,
+                            ts: rfc3339_now(),
+                            text,
+                        });
                     }
                 }
                 Ok(None) => break,
@@ -580,6 +621,57 @@ fn spawn_reader(
             }
         }
     });
+}
+
+/// Rader efter `since` ur ringbufferten, med sekvensen som cursor. Rader som
+/// fallit ur fönstret kan inte längre skickas — det är samma förlust som
+/// `docker logs` utan lagrad backlog.
+fn window_lines(
+    buffer: &VecDeque<ConsoleLine>,
+    since: Option<u64>,
+) -> (Vec<(String, String)>, u64) {
+    let mut cursor = since.unwrap_or(0);
+    let mut lines = Vec::new();
+    for line in buffer {
+        if since.is_some_and(|since| line.sequence <= since) {
+            continue;
+        }
+        cursor = cursor.max(line.sequence);
+        lines.push((line.ts.clone(), line.text.clone()));
+    }
+    (lines, cursor)
+}
+
+/// JVM:ens rad kan innehålla ANSI-koder och kontrolltecken som masterns
+/// `logs.*.text` inte tar emot. Tomma rader finns det ingen panel för.
+fn clean_line(raw: &str) -> Option<String> {
+    let mut text = String::with_capacity(raw.len().min(MAX_LOG_LINE_CHARS));
+    let mut chars = 0;
+    let mut in_escape = false;
+    for ch in raw.chars() {
+        if in_escape {
+            // CSI/OSC avslutas med en bokstav ("\u{1b}[32m" → "m").
+            if ch.is_ascii_alphabetic() {
+                in_escape = false;
+            }
+            continue;
+        }
+        if ch == '\u{1b}' {
+            in_escape = true;
+            continue;
+        }
+        if ch == '\r' || (ch.is_control() && ch != '\t') {
+            continue;
+        }
+        if chars >= MAX_LOG_LINE_CHARS {
+            break;
+        }
+        text.push(ch);
+        chars += 1;
+    }
+
+    let text = text.trim_end();
+    (!text.trim().is_empty()).then(|| text.to_string())
 }
 
 fn rfc3339_now() -> String {
@@ -1074,12 +1166,28 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(600)).await;
         let sample = manager
-            .sample("1f0a9c1e-0000-4000-8000-000000000002")
+            .sample("1f0a9c1e-0000-4000-8000-000000000002", None)
             .await
             .expect("running sample");
         assert_eq!(sample.status, "ONLINE");
         assert!(!sample.logs.is_empty(), "ping skriver till konsolen");
         assert!(sample.memory_used_mb.is_some());
+
+        // Samma rader syns för den snabba vägen, och cursorn flyttar sig
+        // bara över rader som faktiskt skickats.
+        let server_id = "1f0a9c1e-0000-4000-8000-000000000002";
+        let (lines, cursor) = manager
+            .new_lines(server_id, None)
+            .await
+            .expect("console lines");
+        assert_eq!(lines.len(), sample.logs.len());
+        assert_eq!(cursor, sample.cursor);
+        let (empty, same_cursor) = manager
+            .new_lines(server_id, Some(cursor))
+            .await
+            .expect("console lines");
+        assert!(empty.is_empty(), "inget nytt efter cursorn");
+        assert_eq!(same_cursor, cursor);
 
         let stop = manager
             .stop(&json!({"server_id": "1f0a9c1e-0000-4000-8000-000000000002"}))
@@ -1130,5 +1238,50 @@ mod tests {
 
         manager.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn line(sequence: u64, text: &str) -> ConsoleLine {
+        ConsoleLine {
+            sequence,
+            ts: rfc3339_from_unix(0),
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn the_console_window_only_returns_lines_after_the_cursor() {
+        let buffer: VecDeque<ConsoleLine> = vec![line(1, "a"), line(2, "b"), line(3, "c")].into();
+
+        let (all, cursor) = window_lines(&buffer, None);
+        assert_eq!(all.len(), 3);
+        assert_eq!(cursor, 3);
+
+        let (new, cursor) = window_lines(&buffer, Some(2));
+        assert_eq!(
+            new,
+            vec![("1970-01-01T00:00:00Z".to_string(), "c".to_string())]
+        );
+        assert_eq!(cursor, 3);
+
+        // En cursor som redan är skickad ger inget — och flyttar sig inte.
+        let (none, cursor) = window_lines(&buffer, Some(3));
+        assert!(none.is_empty());
+        assert_eq!(cursor, 3);
+    }
+
+    #[test]
+    fn console_lines_lose_ansi_and_control_characters() {
+        assert_eq!(
+            clean_line("\u{1b}[32mDone\u{1b}[0m\r").as_deref(),
+            Some("Done")
+        );
+        assert_eq!(clean_line("   "), None);
+        assert_eq!(clean_line("keep\ttabs"), Some("keep\ttabs".to_string()));
+
+        let long = "x".repeat(MAX_LOG_LINE_CHARS + 10);
+        assert_eq!(
+            clean_line(&long).map(|text| text.chars().count()),
+            Some(MAX_LOG_LINE_CHARS)
+        );
     }
 }

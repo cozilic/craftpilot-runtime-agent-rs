@@ -650,16 +650,27 @@ impl Agent {
 
         for id in servers {
             let since = self.store.log_cursor(&id).map(str::to_string);
+            // En native server har ingen containerlogg: raderna kommer ur
+            // processens egen ringbuffert, med sekvensen som cursor. Annars
+            // går vägen via `docker logs` som förut. Spelarräkningen för en
+            // process kommer från ping, inte från join/leave-rader här.
             let (logs, cursor) = match self
-                .reporter
-                .new_logs(&self.docker, &id, since.as_deref())
+                .processes
+                .new_lines(&id, log_sequence(since.as_deref()))
                 .await
             {
-                Ok(batch) => batch,
-                Err(err) => {
-                    debug!(server_id = %id, error = %err, "reading new console lines failed");
-                    continue;
-                }
+                Some((logs, cursor)) => (logs, Some(cursor.to_string())),
+                None => match self
+                    .reporter
+                    .new_logs(&self.docker, &id, since.as_deref())
+                    .await
+                {
+                    Ok(batch) => batch,
+                    Err(err) => {
+                        debug!(server_id = %id, error = %err, "reading new console lines failed");
+                        continue;
+                    }
+                },
             };
             if logs.is_empty() {
                 continue;
@@ -1602,7 +1613,11 @@ impl Agent {
             let since = self.store.log_cursor(id).map(str::to_string);
             // En native server mäts ur sin egen process; containervägen svarar
             // `None` och äger då rapporten precis som förut.
-            let sample = if let Some(process) = self.processes.sample(id).await {
+            let sample = if let Some(process) = self
+                .processes
+                .sample(id, log_sequence(since.as_deref()))
+                .await
+            {
                 let players = if process.status == "ONLINE" {
                     crate::ping::players_online("127.0.0.1", process.port).await
                 } else {
@@ -1627,7 +1642,7 @@ impl Agent {
                     network_tx_bytes: None,
                     artifact_present,
                     logs: process.logs,
-                    cursor: None,
+                    cursor: Some(process.cursor.to_string()),
                 }
             } else {
                 match self
@@ -1866,6 +1881,13 @@ fn needs_new_credential(err: &AgentError) -> bool {
     matches!(err, AgentError::Unauthorized)
 }
 
+/// Loggkursorn i state-filen är en tidsstämpel för en container och ett
+/// sekvensnummer för en process. Ett värde som inte är ett tal (en server som
+/// bytt körmiljö) läses som "från början" — bufferten är ändå bara 400 rader.
+fn log_sequence(cursor: Option<&str>) -> Option<u64> {
+    cursor?.parse().ok()
+}
+
 /// Får den snabba loggvägen köras? En väg som stängts av efter 404 provas
 /// igen efter `CONSOLE_PUSH_RETRY_SECONDS`, så en deploy inte lämnar noden på
 /// 10 s-rapporten till nästa omstart.
@@ -1970,8 +1992,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        console_push_allowed, deletable_server_data, insert_network_counters, needs_new_credential,
-        sha256_hex, unix_seconds, Agent, CONSOLE_PUSH_RETRY_SECONDS,
+        console_push_allowed, deletable_server_data, insert_network_counters, log_sequence,
+        needs_new_credential, sha256_hex, unix_seconds, Agent, CONSOLE_PUSH_RETRY_SECONDS,
     };
     use crate::config::Config;
     use crate::error::AgentError;
@@ -2338,6 +2360,14 @@ mod tests {
     /// En 404 stänger av den snabba konsolvägen i en minut — inte för all
     /// framtid. Utan omförsöket låg en nod kvar på 10 s-rapporten efter en
     /// deploy som tillfälligt svarade 404.
+    #[test]
+    fn the_console_cursor_of_a_process_is_a_sequence_number() {
+        assert_eq!(log_sequence(Some("12")), Some(12));
+        // En container-cursor är en tidsstämpel och läses som "från början".
+        assert_eq!(log_sequence(Some("2026-01-01T00:00:00Z")), None);
+        assert_eq!(log_sequence(None), None);
+    }
+
     #[test]
     fn the_fast_console_path_is_retried_after_a_404() {
         let now = Instant::now();
