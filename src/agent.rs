@@ -79,6 +79,9 @@ pub struct Agent {
     store: StateStore,
     api: MasterClient,
     docker: Docker,
+    /// Servrar som körs som barnprocesser (native-läge, se
+    /// docs/RUNTIME-NODE-PROCESS.md i mastern). Tom i containerläget.
+    processes: crate::process::ProcessManager,
     snapshot: Snapshotter,
     files: Files,
     file_tree: Arc<FileTreeIndex>,
@@ -154,11 +157,16 @@ impl Agent {
             cfg.state_dir.clone(),
             cfg.data_gid,
         );
+        let processes = crate::process::ProcessManager::new(
+            cfg.state_dir.join("runtime").join("jre"),
+            std::time::Duration::from_secs(cfg.stop_grace_seconds.max(1)),
+        );
         Ok(Self {
             cfg,
             store,
             api,
             docker,
+            processes,
             snapshot,
             files,
             file_tree,
@@ -185,7 +193,11 @@ impl Agent {
         self.remove_disabled_tunnel()?;
         self.file_tree.start();
         self.start_session().await?;
-        self.main_loop().await
+        let result = self.main_loop().await;
+        // Job Objectets kill-on-close täcker en kraschad agent; en vanlig
+        // avstängning ska ändå städa innan processen avslutas.
+        self.processes.shutdown().await;
+        result
     }
 
     /// SFTP kan ha varit påslaget tidigare. Containern kör med restart-policy,
@@ -964,6 +976,17 @@ impl Agent {
     /// som fallback. Migrationer använder samma väg så en källserver alltid
     /// stängs av städat innan datan arkiveras.
     async fn stop_server(&self, payload: &Value) -> Result<crate::docker::StopOutcome> {
+        // En server som körs som barnprocess har ingen container och inget
+        // RCON-fönster härifrån: stoppen går över processens stdin.
+        if let Ok(server_id) = crate::docker::server_id(payload) {
+            if self.processes.is_running(&server_id).await {
+                let outcome = self.processes.stop(payload).await?;
+                return Ok(crate::docker::StopOutcome {
+                    already_stopped: outcome.already_stopped,
+                });
+            }
+        }
+
         let settings = self.rcon_settings(payload);
         self.docker.stop(payload, settings.as_ref()).await
     }
@@ -971,7 +994,30 @@ impl Agent {
     /// `cancel_start` avbryter en hängande STARTING. Mastern sätter CANCELLED
     /// först när acken bekräftar, så statusen speglar vad noden faktiskt gjorde.
     async fn cancel_start(&self, payload: &Value) -> Result<crate::docker::StopOutcome> {
+        if let Ok(server_id) = crate::docker::server_id(payload) {
+            if self.processes.is_running(&server_id).await {
+                let outcome = self.processes.stop(payload).await?;
+                return Ok(crate::docker::StopOutcome {
+                    already_stopped: outcome.already_stopped,
+                });
+            }
+        }
+
         self.docker.cancel_start(payload).await
+    }
+
+    /// Konsol: en process skriver till sin stdin, en container kör via
+    /// `docker exec`. Samma svarsform, så acken ser likadan ut.
+    async fn console_command(&self, payload: &Value) -> Result<String> {
+        let running = match crate::docker::server_id(payload) {
+            Ok(server_id) => self.processes.is_running(&server_id).await,
+            Err(_) => false,
+        };
+        if running {
+            self.processes.console(payload).await
+        } else {
+            self.docker.console(payload).await
+        }
     }
 
     /// `delete_server` tar bort serverns runtime-spår på noden: containern
@@ -1053,31 +1099,62 @@ impl Agent {
     async fn execute(&mut self, command: &Command) -> AckRequest {
         let (success, result_code, message, container_id) = match command.command_type.as_str() {
             "start" => {
-                let password = self.ensure_rcon_password(&command.payload);
-                match self
-                    .docker
-                    .start(&command.payload, password.as_deref())
-                    .await
-                {
-                    Ok(outcome) => (
-                        true,
-                        if outcome.already_running {
-                            "ALREADY_RUNNING"
-                        } else {
-                            "STARTED"
-                        }
-                        .to_string(),
-                        None,
-                        Some(outcome.container_id),
-                    ),
-                    Err(err) => {
-                        warn!(command_id = %command.id, error = %err, "start failed");
-                        (
-                            false,
-                            "RUNTIME_ERROR".to_string(),
-                            Some(ack_message(&err)),
+                // `process` i payloaden är masterns besked om att servern körs
+                // nativt. Ett container-block får aldrig tolkas som en process.
+                if command.payload.get("process").is_some() {
+                    let outcome = self
+                        .processes
+                        .start(&command.payload, &self.cfg.server_data_root)
+                        .await;
+                    match outcome {
+                        Ok(outcome) => (
+                            true,
+                            if outcome.already_running {
+                                "ALREADY_RUNNING"
+                            } else {
+                                "STARTED"
+                            }
+                            .to_string(),
                             None,
-                        )
+                            None,
+                        ),
+                        Err(err) => {
+                            warn!(command_id = %command.id, error = %err, "process start failed");
+                            (
+                                false,
+                                "RUNTIME_ERROR".to_string(),
+                                Some(ack_message(&err)),
+                                None,
+                            )
+                        }
+                    }
+                } else {
+                    let password = self.ensure_rcon_password(&command.payload);
+                    match self
+                        .docker
+                        .start(&command.payload, password.as_deref())
+                        .await
+                    {
+                        Ok(outcome) => (
+                            true,
+                            if outcome.already_running {
+                                "ALREADY_RUNNING"
+                            } else {
+                                "STARTED"
+                            }
+                            .to_string(),
+                            None,
+                            Some(outcome.container_id),
+                        ),
+                        Err(err) => {
+                            warn!(command_id = %command.id, error = %err, "start failed");
+                            (
+                                false,
+                                "RUNTIME_ERROR".to_string(),
+                                Some(ack_message(&err)),
+                                None,
+                            )
+                        }
                     }
                 }
             }
@@ -1105,7 +1182,7 @@ impl Agent {
                     )
                 }
             },
-            "console" => match self.docker.console(&command.payload).await {
+            "console" => match self.console_command(&command.payload).await {
                 Ok(raw) => (
                     true,
                     "CONSOLE_EXECUTED".to_string(),
@@ -1523,21 +1600,52 @@ impl Agent {
                 })
             });
             let since = self.store.log_cursor(id).map(str::to_string);
-            let sample = match self
-                .reporter
-                .sample(
-                    &self.docker,
-                    &self.cfg.server_data_root,
-                    id,
-                    since.as_deref(),
-                    artifact,
-                )
-                .await
-            {
-                Ok(sample) => sample,
-                Err(err) => {
-                    warn!(server_id = %id, error = %err, "sampling server telemetry failed");
-                    continue;
+            // En native server mäts ur sin egen process; containervägen svarar
+            // `None` och äger då rapporten precis som förut.
+            let sample = if let Some(process) = self.processes.sample(id).await {
+                let players = if process.status == "ONLINE" {
+                    crate::ping::players_online("127.0.0.1", process.port).await
+                } else {
+                    None
+                };
+                let server_root = self.cfg.server_data_root.join(id);
+                let artifact_present = artifact.map(|artifact| {
+                    std::fs::metadata(server_root.join(artifact.jar))
+                        .map(|meta| meta.len() >= artifact.min_bytes)
+                        .unwrap_or(false)
+                });
+                crate::telemetry::Sample {
+                    status: process.status,
+                    cpu_percent: process.cpu_percent,
+                    memory_used_mb: process.memory_used_mb,
+                    memory_limit_mb: process.memory_limit_mb,
+                    uptime_seconds: process.uptime_seconds,
+                    players_online: players,
+                    players_max: None,
+                    disk_used_mb: None,
+                    network_rx_bytes: None,
+                    network_tx_bytes: None,
+                    artifact_present,
+                    logs: process.logs,
+                    cursor: None,
+                }
+            } else {
+                match self
+                    .reporter
+                    .sample(
+                        &self.docker,
+                        &self.cfg.server_data_root,
+                        id,
+                        since.as_deref(),
+                        artifact,
+                    )
+                    .await
+                {
+                    Ok(sample) => sample,
+                    Err(err) => {
+                        warn!(server_id = %id, error = %err, "sampling server telemetry failed");
+                        continue;
+                    }
                 }
             };
             if let Some(cursor) = sample.cursor.as_deref() {
