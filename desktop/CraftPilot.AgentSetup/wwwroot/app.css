@@ -352,10 +352,80 @@ h1 span {
   white-space: nowrap;
 }
 
+/* Lägesvalet: Docker (container) eller process (utan Docker Desktop). */
+.mode-picker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: rgba(15, 23, 29, 0.55);
+}
+
+.mode-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 220px;
+}
+
+.mode-title {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.mode-hint {
+  margin: 0;
+  color: var(--faint);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.mode-switch {
+  display: inline-flex;
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(5, 10, 13, 0.5);
+}
+
+.mode-button {
+  padding: 8px 14px;
+  border: 0;
+  border-radius: 7px;
+  color: var(--muted);
+  background: transparent;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.mode-button:hover {
+  color: var(--text);
+}
+
+.mode-button[aria-pressed="true"] {
+  color: #0b1114;
+  background: var(--accent);
+}
+
+.mode-button:focus-visible {
+  outline: 2px solid rgba(243, 185, 95, 0.6);
+  outline-offset: 2px;
+}
+
 .status-grid {
   display: grid;
-  /* Fem kort: Docker, Master, Agent, SFTP och Anslutning. */
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  /* Korten varierar med läget: Docker-läget har Docker och SFTP, processläget
+     Java och Tunnel i stället. */
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
   gap: 11px;
   margin-bottom: 14px;
 }

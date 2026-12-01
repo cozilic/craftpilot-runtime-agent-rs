@@ -67,7 +67,7 @@ public sealed class ProcessAgentRunner : IDisposable
     /// Returnerar orsaken när något saknas eller starten misslyckas — panelen
     /// visar den raden i stället för en generisk felruta.
     /// </summary>
-    public ProcessAgentStartResult Start(ProcessAgentLayout layout)
+    public ProcessAgentStartResult Start(ProcessAgentLayout layout, string masterUrl = MasterUrl.Default)
     {
         if (IsRunning)
         {
@@ -100,7 +100,7 @@ public sealed class ProcessAgentRunner : IDisposable
             RedirectStandardError = true,
         };
 
-        foreach (var (key, value) in layout.BuildEnvironment())
+        foreach (var (key, value) in layout.BuildEnvironment(masterUrl))
         {
             startInfo.Environment[key] = value;
         }

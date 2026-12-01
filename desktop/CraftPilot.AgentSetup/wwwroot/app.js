@@ -8,6 +8,9 @@ const state = {
   busy: false,
   loaded: false,
   dockerReady: false,
+  // "docker" eller "process": styr vilka kort som visas och vilken väg
+  // åtgärderna tar i panelen.
+  runtimeMode: 'docker',
   installed: false,
   agentExists: false,
   updating: false,
@@ -61,6 +64,89 @@ function setCard(cardId, dotId, badgeId, valueId, kind, badge, value, title) {
   }
 
   $(cardId).dataset.status = kind;
+}
+
+function isProcessMode() {
+  return state.runtimeMode === 'process';
+}
+
+// Lägesvalet byter vilka kort som syns. Docker-kortet, SFTP och Docker-rutan
+// hör till Docker-läget; Java och Tunnel hör till processläget.
+function applyMode(mode) {
+  const process = mode === 'process';
+  state.runtimeMode = process ? 'process' : 'docker';
+
+  for (const id of ['docker-card', 'sftp-card', 'sftp-row', 'settings-docker-hint']) {
+    const node = $(id);
+    if (node) {
+      node.hidden = process;
+    }
+  }
+
+  for (const id of ['java-card', 'tunnel-card', 'settings-process-hint']) {
+    const node = $(id);
+    if (node) {
+      node.hidden = !process;
+    }
+  }
+
+  // Processläget har ingen agentimage att hämta, så Uppdatera hör inte dit.
+  const update = $('update');
+  if (update) {
+    update.hidden = process;
+  }
+
+  for (const [id, value] of [['mode-docker', 'docker'], ['mode-process', 'process']]) {
+    const button = $(id);
+    if (button) {
+      button.setAttribute('aria-pressed', state.runtimeMode === value ? 'true' : 'false');
+    }
+  }
+
+  const hint = $('mode-hint');
+  if (hint) {
+    hint.textContent = t(process ? 'mode.processHint' : 'mode.dockerHint');
+  }
+
+  if (process) {
+    $('docker-notice').hidden = true;
+  }
+}
+
+// Java-kortet och Tunnel-kortet. Agenten skriver JRE-steget, claim-koden och
+// frpc-läget i sin logg, och panelen läser den — mastern tillfrågas inte.
+function renderProcess(process) {
+  if (!isProcessMode()) {
+    return;
+  }
+
+  const info = process ?? {};
+  const versions = Array.isArray(info.javaVersions) ? info.javaVersions : [];
+  const javaLabel = versions.length
+    ? versions.map((major) => `Java ${major}`).join(' · ')
+    : '—';
+
+  if (info.javaState === 'ready') {
+    setCard('java-card', 'java-dot', 'java-badge', 'java-value', 'ok', t('common.ready'), javaLabel);
+  } else if (info.javaState === 'installing') {
+    setCard('java-card', 'java-dot', 'java-badge', 'java-value', 'warn', t('java.installing'), t('java.installingHint'));
+  } else if (info.javaState === 'failed') {
+    setCard('java-card', 'java-dot', 'java-badge', 'java-value', 'bad', t('common.error'), t('java.failedHint'));
+  } else {
+    setCard('java-card', 'java-dot', 'java-badge', 'java-value', 'idle', t('common.waiting'), t('java.notStarted'));
+  }
+
+  if (info.tunnelState === 'running') {
+    setCard('tunnel-card', 'tunnel-dot', 'tunnel-badge', 'tunnel-value', 'ok', t('tunnel.on'), t('tunnel.onHint'));
+  } else if (info.tunnelState === 'pending') {
+    setCard('tunnel-card', 'tunnel-dot', 'tunnel-badge', 'tunnel-value', 'warn', t('tunnel.waiting'), t('tunnel.waitingHint'));
+  } else if (info.tunnelState === 'off') {
+    setCard('tunnel-card', 'tunnel-dot', 'tunnel-badge', 'tunnel-value', 'idle', t('tunnel.off'), t('tunnel.offHint'));
+  } else if (info.tunnelState === 'failed') {
+    setCard('tunnel-card', 'tunnel-dot', 'tunnel-badge', 'tunnel-value', 'bad', t('common.error'), t('tunnel.failedHint'));
+  } else {
+    setCard('tunnel-card', 'tunnel-dot', 'tunnel-badge', 'tunnel-value', 'idle', t('common.waiting'), t('tunnel.notStarted'));
+  }
 }
 
 function versionLabel(value) {
@@ -479,8 +565,9 @@ function updateCardActions() {
   const agentRunning = Boolean(status.agentRunning);
   const sftpEnabled = status.sftp?.enabled !== false;
 
-  $('agent-start').disabled = state.busy || !state.dockerReady || !installed || agentRunning;
-  $('agent-stop').disabled = state.busy || !state.dockerReady || !installed || !agentRunning;
+  const runtimeReady = isProcessMode() ? installed : state.dockerReady;
+  $('agent-start').disabled = state.busy || !runtimeReady || !installed || agentRunning;
+  $('agent-stop').disabled = state.busy || !runtimeReady || !installed || !agentRunning;
 
   // SFTP ägs av agenten: stopp = flaggan av (containern tas bort, volymerna
   // ligger kvar), start = flaggan på igen. Agenten måste läsa om flaggan, så
@@ -502,13 +589,16 @@ function updateCardActions() {
 function renderStatus(status) {
   state.status = status;
   state.loaded = true;
+  applyMode(status.runtimeMode || 'docker');
   renderOverview(status);
   const dockerState = status.dockerState || (status.dockerOk ? 'ready' : 'error');
   state.dockerReady = dockerState === 'ready';
   state.installed = Boolean(status.installed);
   state.agentExists = Boolean(status.agentExists);
 
-  if (state.dockerReady) {
+  if (isProcessMode()) {
+    // Docker-kortet är dolt i processläget; Java och Tunnel visas i stället.
+  } else if (state.dockerReady) {
     setCard(
       'docker-card', 'docker-dot', 'docker-badge', 'docker-value',
       'ok', t('common.ready'),
@@ -535,7 +625,9 @@ function renderStatus(status) {
     );
   }
 
-  setDockerNotice(status, dockerState);
+  if (!isProcessMode()) {
+    setDockerNotice(status, dockerState);
+  }
 
   if (status.masterOk) {
     const latency = status.masterLatencyMs != null ? ` · ${status.masterLatencyMs} ms` : '';
@@ -557,7 +649,24 @@ function renderStatus(status) {
   }
 
   const tag = imageTag(status.agentImage);
-  if (!state.dockerReady) {
+  if (isProcessMode()) {
+    if (status.agentRunning) {
+      setCard(
+        'agent-card', 'agent-dot', 'agent-badge', 'agent-value',
+        'ok', t('common.running'), t('agent.processRunning')
+      );
+    } else if (status.installed) {
+      setCard(
+        'agent-card', 'agent-dot', 'agent-badge', 'agent-value',
+        'warn', t('common.stopped'), t('agent.processDown')
+      );
+    } else {
+      setCard(
+        'agent-card', 'agent-dot', 'agent-badge', 'agent-value',
+        'idle', t('common.missing'), t('common.notInstalled')
+      );
+    }
+  } else if (!state.dockerReady) {
     setCard(
       'agent-card', 'agent-dot', 'agent-badge', 'agent-value',
       'idle', t('common.waiting'),
@@ -590,14 +699,19 @@ function renderStatus(status) {
     );
   }
 
-  renderSftp(status);
+  if (!isProcessMode()) {
+    renderSftp(status);
+  }
   updateCardActions();
 
-  if (!state.dockerReady) {
+  // Anslutningskortet väntar på rätt sak i vartdera läget: Docker i Docker-
+  // läget, agentens binärer i processläget.
+  const runtimeReady = isProcessMode() ? Boolean(status.installed) : state.dockerReady;
+  if (!runtimeReady) {
     setCard(
       'claim-card', 'claim-dot', 'claim-badge', 'claim-value',
       'idle', t('common.waiting'),
-      t('claim.waitingDocker')
+      t(isProcessMode() ? 'claim.notInstalled' : 'claim.waitingDocker')
     );
     $('claim-code').textContent = '—';
     $('copy-claim').disabled = true;
@@ -626,6 +740,8 @@ function renderStatus(status) {
     $('claim-code').textContent = '—';
     $('copy-claim').disabled = true;
   }
+
+  renderProcess(status.process);
 
   if (document.activeElement !== $('data-dir')) {
     $('data-dir').value = status.dataDir || '';
@@ -680,8 +796,11 @@ function appendLog(message) {
 }
 
 function applyControls() {
-  const canInstall = state.dockerReady && !state.busy;
-  const canManage = state.installed && state.dockerReady && !state.busy;
+  // Processläget kräver ingen Docker Desktop: agentens binärer är det enda
+  // som behöver finnas.
+  const runtimeReady = isProcessMode() ? true : state.dockerReady;
+  const canInstall = runtimeReady && !state.busy;
+  const canManage = state.installed && runtimeReady && !state.busy;
 
   for (const id of ['install', 'install-panel']) {
     $(id).disabled = !canInstall;
@@ -690,7 +809,7 @@ function applyControls() {
 
   // Stoppa och Ta bort gäller även en container som panelen inte installerat
   // själv (t.ex. efter en tidigare installation eller start-rs-agent.ps1).
-  const canManageContainer = (state.installed || state.agentExists) && state.dockerReady && !state.busy;
+  const canManageContainer = (state.installed || state.agentExists) && runtimeReady && !state.busy;
   $('stop').disabled = !canManageContainer;
   $('remove').disabled = !canManageContainer;
   $('cancel').disabled = !state.busy;
@@ -698,7 +817,7 @@ function applyControls() {
   $('open-folder').disabled = state.busy;
   $('startup').disabled = state.busy;
   $('load-logs').disabled = state.busy || !state.installed;
-  $('prune-servers').disabled = state.busy || !state.dockerReady;
+  $('prune-servers').disabled = state.busy || !state.dockerReady || isProcessMode();
   $('update-now').disabled = state.busy;
   $('sftp-enabled').disabled = state.busy;
   $('panel-update').disabled = state.busy || state.checking;
@@ -941,12 +1060,14 @@ function renderServers(status) {
   ).length;
   const prune = $('prune-servers');
   if (prune) {
-    prune.hidden = stopped === 0;
+    prune.hidden = stopped === 0 || isProcessMode();
     prune.textContent = stopped === 1
       ? t('servers.pruneOne')
       : t('servers.pruneMany', { count: stopped });
   }
-  empty.textContent = status.dockerOk === false ? t('servers.dockerDown') : t('servers.empty');
+  empty.textContent = !isProcessMode() && status.dockerOk === false
+    ? t('servers.dockerDown')
+    : t('servers.empty');
 }
 
 function setBusy(busy) {
@@ -1040,7 +1161,7 @@ async function runOperation(path, body, label) {
     return;
   }
 
-  if (!state.dockerReady) {
+  if (!state.dockerReady && !isProcessMode()) {
     appendLog(t('log.dockerRequired'));
     return;
   }
@@ -1080,7 +1201,7 @@ async function runOperation(path, body, label) {
 }
 
 function install() {
-  if (!state.dockerReady) {
+  if (!state.dockerReady && !isProcessMode()) {
     appendLog(t('log.dockerRequiredInstall'));
     return;
   }
@@ -1439,8 +1560,59 @@ $('quit').addEventListener('click', async () => {
   window.close();
 });
 
+// Lägesvalet. En körande agent stoppas först, så två agenter inte kör
+// samtidigt mot samma nod när läget byts.
+async function setRuntimeMode(mode) {
+  const target = mode === 'process' ? 'process' : 'docker';
+  if (state.busy || target === state.runtimeMode) {
+    return;
+  }
+
+  if (state.status && state.status.agentRunning && !window.confirm(t('mode.switchConfirm'))) {
+    return;
+  }
+
+  setBusy(true);
+  try {
+    if (state.status && state.status.agentRunning) {
+      await api('/api/stop', { method: 'POST', body: '{}' });
+    }
+
+    const result = await api('/api/mode', {
+      method: 'POST',
+      body: JSON.stringify({ mode: target }),
+    });
+
+    if (result.output) {
+      appendLog(result.output);
+    }
+
+    if (result.status) {
+      renderStatus(result.status);
+    } else {
+      await refresh(false);
+    }
+
+    appendLog(t('log.modeChanged', { mode: t(target === 'process' ? 'mode.process' : 'mode.docker') }));
+  } catch (error) {
+    appendLog(t('log.errorPrefix', { error: error.message }));
+  } finally {
+    setBusy(false);
+  }
+}
+
+function setupModeSwitch() {
+  for (const id of ['mode-docker', 'mode-process']) {
+    const button = $(id);
+    if (button) {
+      button.addEventListener('click', () => setRuntimeMode(button.dataset.mode));
+    }
+  }
+}
+
 i18n.setLanguage(i18n.detect());
 setupTabs();
+setupModeSwitch();
 setupLanguage();
 setupUpdateSetting();
 refresh(true);

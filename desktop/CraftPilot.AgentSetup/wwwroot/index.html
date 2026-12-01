@@ -72,6 +72,19 @@
           </div>
         </section>
 
+        <section class="mode-picker" aria-labelledby="mode-title">
+          <div class="mode-copy">
+            <span class="mode-title" id="mode-title" data-i18n="mode.title">Körläge</span>
+            <p class="mode-hint" id="mode-hint" data-i18n="mode.dockerHint">Agenten körs som en container. Kräver Docker Desktop.</p>
+          </div>
+          <div class="mode-switch" role="group" aria-labelledby="mode-title">
+            <button class="mode-button" id="mode-docker" type="button" data-mode="docker"
+                    aria-pressed="true" data-i18n="mode.docker">Docker</button>
+            <button class="mode-button" id="mode-process" type="button" data-mode="process"
+                    aria-pressed="false" data-i18n="mode.process">Utan Docker</button>
+          </div>
+        </section>
+
         <section class="stats-grid" aria-label="Nodstatistik" data-i18n-aria-label="stats.label">
           <article class="stat-card">
             <span class="stat-label" data-i18n="stats.servers">Servrar</span>
@@ -183,6 +196,26 @@
             </div>
           </article>
 
+          <article class="status-card" id="java-card" hidden>
+            <div class="card-head">
+              <span class="dot dot-idle" id="java-dot" aria-hidden="true"></span>
+              <span class="card-label" data-i18n="label.java">Java</span>
+              <span class="badge badge-idle" id="java-badge" data-i18n="common.checking">Kontrollerar</span>
+            </div>
+            <p class="card-value" id="java-value" data-i18n="common.checkingEllipsis">Kontrollerar…</p>
+            <p class="stat-hint" id="java-hint"></p>
+          </article>
+
+          <article class="status-card" id="tunnel-card" hidden>
+            <div class="card-head">
+              <span class="dot dot-idle" id="tunnel-dot" aria-hidden="true"></span>
+              <span class="card-label" data-i18n="label.tunnel">Tunnel</span>
+              <span class="badge badge-idle" id="tunnel-badge" data-i18n="common.checking">Kontrollerar</span>
+            </div>
+            <p class="card-value" id="tunnel-value" data-i18n="common.checkingEllipsis">Kontrollerar…</p>
+            <p class="stat-hint" id="tunnel-hint"></p>
+          </article>
+
           <article class="status-card" id="sftp-card">
             <div class="card-head">
               <span class="dot dot-idle" id="sftp-dot" aria-hidden="true"></span>
@@ -254,12 +287,16 @@
             </label>
           </div>
 
-          <p class="hint">
+          <p class="hint" id="settings-docker-hint">
             <span data-i18n="settings.hintBefore">Agenten ansluter alltid till </span><code>https://craftpilot.se</code><span data-i18n="settings.hintAfter">. Serverdata är mappen där agenten skapar och kör dina servrar.
-            Rust-agenten kör servrarna som Docker-containrar, så Docker Desktop måste vara igång – det finns ingen Docker-fri start.</span>
+            I Docker-läget kör Rust-agenten servrarna som containrar, så Docker Desktop måste vara igång.</span>
           </p>
 
-          <label class="check-row" for="sftp-enabled">
+          <p class="hint" id="settings-process-hint" hidden data-i18n="settings.processHint">
+            I processläget kör agenten servrarna direkt på datorn. Ingen Docker Desktop behövs, och Java hämtas automatiskt av agenten.
+          </p>
+
+          <label class="check-row" id="sftp-row" for="sftp-enabled">
             <input id="sftp-enabled" type="checkbox">
             <span>
               <strong data-i18n="settings.sftpTitle">SFTP på den här noden</strong>
