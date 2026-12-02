@@ -251,14 +251,20 @@ app.MapPost("/api/startup", (StartupRequest request) =>
     }
 });
 
+var setupService = app.Services.GetRequiredService<AgentSetupService>();
+var updateChecker = app.Services.GetRequiredService<UpdateChecker>();
+
+// Panelen äger agentprocessen i processläget. En barnprocess överlever sin
+// förälder i Windows, så panelens avslut måste stoppa agenten — annars kör
+// noden vidare osynligt med JVM:arna kvar i agentens Job Object.
+PanelShutdown.StopAgentOnExit(app.Lifetime.ApplicationStopping, setupService.StopOwnedAgentOnExit);
+
 await app.StartAsync();
 
 var url = app.Urls.FirstOrDefault() ?? "http://127.0.0.1:5188";
 Console.WriteLine($"CraftPilot Agent Setup UI: {url}");
 Console.WriteLine("Panelen körs i trayen. Välj Avsluta i tray-menyn för att stoppa panelen.");
 
-var setupService = app.Services.GetRequiredService<AgentSetupService>();
-var updateChecker = app.Services.GetRequiredService<UpdateChecker>();
 if (!WebViewWindow.TryStart(url, app.Lifetime, setupService, updateChecker, !startInTray))
 {
     if (!startInTray)
