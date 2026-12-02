@@ -115,12 +115,12 @@ function applyMode(mode) {
 
 // Java-kortet och Tunnel-kortet. Agenten skriver JRE-steget, claim-koden och
 // frpc-läget i sin logg, och panelen läser den — mastern tillfrågas inte.
-function renderProcess(process) {
+function renderProcess(status) {
   if (!isProcessMode()) {
     return;
   }
 
-  const info = process ?? {};
+  const info = status.process ?? {};
   const versions = Array.isArray(info.javaVersions) ? info.javaVersions : [];
   const javaLabel = versions.length
     ? versions.map((major) => `Java ${major}`).join(' · ')
@@ -145,7 +145,16 @@ function renderProcess(process) {
   } else if (info.tunnelState === 'failed') {
     setCard('tunnel-card', 'tunnel-dot', 'tunnel-badge', 'tunnel-value', 'bad', t('common.error'), t('tunnel.failedHint'));
   } else {
-    setCard('tunnel-card', 'tunnel-dot', 'tunnel-badge', 'tunnel-value', 'idle', t('common.waiting'), t('tunnel.notStarted'));
+    // Agenten skriver tunnelraden först när mastern gett noden en tunnel, och
+    // det gör den inte förrän noden är claimad. Kör agenten men har ingen
+    // tunnelrad skrivits än väntar tunneln alltså på kopplingen — kortet får
+    // inte påstå att agenten står stilla.
+    const running = Boolean(status.agentRunning);
+    setCard(
+      'tunnel-card', 'tunnel-dot', 'tunnel-badge', 'tunnel-value',
+      'idle', t('common.waiting'),
+      t(running ? 'claim.waitingLink' : 'tunnel.notStarted')
+    );
   }
 }
 
@@ -745,7 +754,7 @@ function renderStatus(status) {
     $('copy-claim').disabled = true;
   }
 
-  renderProcess(status.process);
+  renderProcess(status);
 
   if (document.activeElement !== $('data-dir')) {
     $('data-dir').value = status.dataDir || '';
