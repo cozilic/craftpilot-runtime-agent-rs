@@ -47,6 +47,27 @@ public sealed class AgentSetupService
     /// </summary>
     public bool AgentStoppedByUser => _settings.Load().AgentStoppedByUser;
 
+    /// <summary>
+    /// Stoppar agentprocessen när panelen avslutas. Panelen är förälder till
+    /// processen, men Windows stänger inga barn när föräldern försvinner: utan
+    /// det här anropet fortsätter agenten — och därmed JVM:arna i dess Job
+    /// Object — att köra efter att panelen stängts.
+    ///
+    /// Användaren har inte stoppat noden med flit, så
+    /// <c>AgentStoppedByUser</c> lämnas orörd och uppstartsvakten får starta
+    /// agenten igen nästa gång panelen startar. Docker-läget har ingen
+    /// barnprocess; där finns inget att stoppa.
+    /// </summary>
+    public void StopOwnedAgentOnExit()
+    {
+        if (!_processAgent.IsRunning)
+        {
+            return;
+        }
+
+        _processAgent.Stop();
+    }
+
     public string InstallDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "CraftPilot",
