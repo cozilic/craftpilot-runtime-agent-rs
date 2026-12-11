@@ -73,7 +73,11 @@ the Python agent — no master changes are required to run it side by side.
   `players_max` from `server.properties` (`max-players`, default 20),
   `players_online` from join/leave console lines, `disk_used_mb` from a recursive walk of the
   server directory (cached for five minutes, symlinks are never followed), `artifact_present`
-  from the jar name and minimum size the master lists in `artifacts`, and new console lines from
+  from the jar name and minimum size the master lists in `artifacts`, `has_mods` from active
+  `.jar`/`.zip` files in `plugins/`/`mods/` (LuckPerms/BlueMap, `.disabled` files and symlinks
+  never count), `who_lines` as the latest Hytale `who` reply seen in the console — one line per
+  world, kept for 30 minutes so the master gets the sum even when the lines arrived on the fast
+  console path (the master parses and sums the counts) — and new console lines from
   `docker logs --timestamps` with a cursor persisted in the state volume (the first report sends a
   400-line backlog; after a restart only new lines are sent).
   Each report consumes a new sequence number, so the master never sees it as a replay. A claimed
@@ -182,7 +186,7 @@ A download larger than `CRAFTPILOT_MAX_UPLOAD_BYTES` is refused before anything 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `CRAFTPILOT_MASTER_URL` | – (required) | Master origin (HTTPS, no path). The agent refuses to start without it. |
-| `CRAFTPILOT_RS_AGENT_IMAGE_TAG` | `0.16` | Image tag the compose files run. Both are read with `--env-file`, so a new image needs no new Desktop build. |
+| `CRAFTPILOT_RS_AGENT_IMAGE_TAG` | `0.17` | Image tag the compose files run. Both are read with `--env-file`, so a new image needs no new Desktop build. |
 | `CRAFTPILOT_AGENT_STATE_DIR` | `/var/lib/craftpilot-agent` | Private state directory. |
 | `CRAFTPILOT_SERVER_DATA_ROOT` | `/srv/craftpilot/servers` | Server data root (used once operations land). |
 | `CRAFTPILOT_NODE_ID` | – | Only to attach an existing node. |
@@ -355,8 +359,8 @@ For Docker Desktop on macOS or Windows, use `compose.desktop.yaml`; see
 
 ### Update a node
 
-`compose.yaml` and `compose.desktop.yaml` pin the image to the stable `0.16` tag, so a node follows
-the 0.16.x releases instead of every push to `main`. `scripts/check-version.sh`, which CI runs,
+`compose.yaml` and `compose.desktop.yaml` pin the image to the stable `0.17` tag, so a node follows
+the 0.17.x releases instead of every push to `main`. `scripts/check-version.sh`, which CI runs,
 fails when Cargo, the panel, the compose files and these docs disagree.
 
 ```sh
@@ -364,12 +368,12 @@ cd /opt/craftpilot-agent
 sudo docker compose pull && sudo docker compose up -d
 ```
 
-An existing install keeps its compose file, so change `:main` to `:0.16` there once
+An existing install keeps its compose file, so change `:main` to `:0.17` there once
 (`/opt/craftpilot-agent/compose.yaml`, or the panel's install directory on Windows) before pulling.
 
 Re-running `sudo ./setup.sh` does the same. On Windows the panel's **Uppdatera** button
 pulls the new image and restarts the container. The tag comes from
-`CRAFTPILOT_RS_AGENT_IMAGE_TAG` (default `0.16`) in the compose files, so a new minor release is one
+`CRAFTPILOT_RS_AGENT_IMAGE_TAG` (default `0.17`) in the compose files, so a new minor release is one
 line in `.env` or `.env.desktop` instead of a new Desktop build.
 
 `.github/workflows/publish-image.yml` builds the Docker image on every pull request and
