@@ -133,7 +133,7 @@ panelens inställningsfil. Kommer agenten inte upp inom tre minuter från startf
 en notis i stället för att noden tystnar.
 
 **Avbryt** avbryter en pågående åtgärd (installation, uppdatering, stopp eller borttagning).
-**Uppdatera** hämtar den image som compose-filen pekar på (`:0.16`) och startar om agenten. **Stoppa** stoppar
+**Uppdatera** hämtar den image som compose-filen pekar på (`:0.17`) och startar om agenten. **Stoppa** stoppar
 containern men behåller både serverdata och agentens state. **Ta bort** tar bort containern och
 panelens installationsfiler (`.env.desktop` och `compose.desktop.yaml`); serverdata, agentens
 state-volym och nodens credential ligger kvar, så nästa installation återansluter samma nod.

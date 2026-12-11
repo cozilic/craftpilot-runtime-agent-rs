@@ -27,6 +27,20 @@ const LOG_WINDOW: usize = 400;
 const MAX_LOG_CHARS: usize = 8192;
 /// En rekursiv genomgång av en stor värld får inte köras varje rapport.
 const DISK_CACHE_SECONDS: u64 = 300;
+/// Hur länge ett läst `who`-svar får följa med rapporterna. Mastern frågar
+/// var femte minut, så tre intervall rymmer en missad körning.
+const WHO_LINE_TTL: Duration = Duration::from_secs(30 * 60);
+/// Ett `who`-svar har en rad per värld; fler rader än så är ingen server.
+const WHO_LINES_MAX: usize = 64;
+/// Rader som kommer tätare än så här hör till samma `who`-svar.
+const WHO_BLOCK_GAP: Duration = Duration::from_secs(2);
+
+/// Ett `who`-svar: en rad per värld, med tiden för sista raden.
+struct WhoBlock {
+    lines: Vec<String>,
+    last: Instant,
+    seen: Instant,
+}
 
 /// Masterns artefaktkrav för en server (`artifacts` i `/servers`).
 pub struct Artifact<'a> {
@@ -40,6 +54,10 @@ pub struct Artifact<'a> {
 pub struct Reporter {
     players: HashMap<String, i64>,
     disk: HashMap<String, (Instant, u64)>,
+    /// Senaste `who`-svaret per server. Rader som hör ihop sparas som en
+    /// lista (en rad per värld) och blocket kan ha kommit i den snabba
+    /// loggposten, så det sparas mellan rapporterna.
+    who: HashMap<String, WhoBlock>,
     /// Senaste kumulativa CPU-räknarna (total, system) per server. `one-shot`
     /// lämnar `precpu_stats` med nollor, så deltat räknas mot förra rapporten.
     cpu: HashMap<String, (u64, u64)>,
@@ -60,6 +78,12 @@ pub struct Sample {
     pub network_rx_bytes: Option<u64>,
     pub network_tx_bytes: Option<u64>,
     pub artifact_present: Option<bool>,
+    /// Laddar servern en egen mod? LuckPerms och BlueMap räknas inte.
+    /// Styr MODS-etiketten på serverkortet i panelen (2026-12-11).
+    pub has_mods: bool,
+    /// Senaste `who`-svaret från Hytales konsol (2026-12-11): en rad per
+    /// värld. Spelet har ingen Server List Ping; mastern summerar raderna.
+    pub who_lines: Vec<String>,
     pub logs: Vec<(String, String)>,
     /// Senaste sedda loggtidsstämpeln, att spara som nästa `since`.
     pub cursor: Option<String>,
@@ -70,6 +94,7 @@ impl Reporter {
         Self {
             players: HashMap::new(),
             disk: HashMap::new(),
+            who: HashMap::new(),
             cpu: HashMap::new(),
         }
     }
@@ -123,6 +148,20 @@ impl Reporter {
         let server_root = data_root.join(server_id);
         let disk_used_mb = self.disk_usage(server_id, &server_root).await;
         let artifact_present = artifact.map(|artifact| has_artifact(&server_root, &artifact));
+        let has_mods = has_player_mods(&server_root);
+        // Hytales `who`-svar (2026-12-11): spelet saknar Server List Ping.
+        // Hela svaret — en rad per värld — följer med varje rapport tills
+        // det blir för gammalt, så mastern får summan även när raderna kom
+        // i den snabba loggposten i stället för i en rapport.
+        let who_lines = if online {
+            self.who
+                .get(server_id)
+                .filter(|block| block.seen.elapsed() < WHO_LINE_TTL)
+                .map(|block| block.lines.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let lines = docker.logs_since(server_id, since).await?;
         let (logs, cursor) = self.collect_new_lines(server_id, since, lines);
@@ -156,6 +195,8 @@ impl Reporter {
             network_rx_bytes,
             network_tx_bytes,
             artifact_present,
+            has_mods,
+            who_lines,
             logs,
             cursor,
         })
@@ -215,6 +256,11 @@ impl Reporter {
                 continue;
             }
             self.apply_player_event(server_id, &text);
+            // Ett `who`-svar sparas även när raden faller utanför
+            // loggfönstret: det är ett tillstånd, inte en händelse.
+            if is_who_line(&text) {
+                self.remember_who(server_id, &text);
+            }
             logs.push((ts, text));
         }
         if logs.len() > LOG_WINDOW {
@@ -222,6 +268,29 @@ impl Reporter {
         }
 
         (logs, cursor)
+    }
+
+    /// Sparar en `who`-rad. Rader som kommer strax efter varandra hör till
+    /// samma svar (en rad per värld); en paus börjar ett nytt svar, så en
+    /// värld som tagits bort inte ligger kvar för evigt.
+    fn remember_who(&mut self, server_id: &str, text: &str) {
+        let now = Instant::now();
+        let block = self
+            .who
+            .entry(server_id.to_string())
+            .or_insert_with(|| WhoBlock {
+                lines: Vec::new(),
+                last: now,
+                seen: now,
+            });
+
+        if block.lines.len() >= WHO_LINES_MAX || now.duration_since(block.last) > WHO_BLOCK_GAP {
+            block.lines.clear();
+        }
+
+        block.lines.push(text.to_string());
+        block.last = now;
+        block.seen = now;
     }
 
     async fn disk_usage(&mut self, server_id: &str, root: &Path) -> Option<u64> {
@@ -290,6 +359,89 @@ fn directory_bytes(root: &Path) -> u64 {
     }
 
     total
+}
+
+/// Kataloger som kan ladda egna plugins/mods (samma två som panelen).
+const MOD_DIRECTORIES: [&str; 2] = ["plugins", "mods"];
+
+/// Jar:ar panelen installerar själv ("Installera LuckPerms" och
+/// "Installera karta"). De gör ingen server moddad i översikten.
+const HELPER_PLUGINS: [&str; 2] = ["luckperms", "bluemap"];
+
+/// Laddar servern minst en egen `.jar`/`.zip`? (2026-12-11)
+///
+/// Samma regel som panelens `PluginDirectory::hasPlayerMods()`: LuckPerms
+/// och BlueMap räknas inte, en `.disabled`-fil laddas inte, och en symlink
+/// är aldrig en modfil. Hytale laddar både `.jar` och `.zip` ur `mods/`;
+/// Minecraft-laddarna läser bara `.jar`, så en zip i `plugins/` räknas inte.
+pub(crate) fn has_player_mods(root: &Path) -> bool {
+    for directory in MOD_DIRECTORIES {
+        let path = root.join(directory);
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // En symlinkad plugins/-katalog kan peka utanför roten och är
+        // aldrig en plugin-katalog (samma regel som panelen).
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            // `file_type()` följer aldrig en symlink, så en länk ut ur
+            // roten varken läses eller räknas.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_file() {
+                continue;
+            }
+
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if name.ends_with(".disabled") {
+                continue;
+            }
+            if HELPER_PLUGINS.iter().any(|helper| name.starts_with(helper)) {
+                continue;
+            }
+
+            let active = name.ends_with(".jar") || (directory == "mods" && name.ends_with(".zip"));
+            if active {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Ett `who`-svar från Hytales konsol: `<värld> (<antal>): <spelare>`.
+///
+/// Mastern tolkar antalet; agenten behöver bara känna igen formen. Regeln
+/// är snäv — ett världsnamn utan mellanslag, ett tal inom parentes och ett
+/// kolon efter — så en vanlig loggrad inte följer med som spelarantal.
+pub(crate) fn is_who_line(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    let Some(open) = trimmed.find(" (") else {
+        return false;
+    };
+    if open == 0 || open > 64 {
+        return false;
+    }
+    // Världsnamnet är ett ord; "Started world (3):" är ingen who-rad.
+    if trimmed[..open].contains(char::is_whitespace) {
+        return false;
+    }
+    let rest = &trimmed[open + 2..];
+    let Some(close) = rest.find(')') else {
+        return false;
+    };
+    let digits = &rest[..close];
+    if digits.is_empty() || digits.len() > 7 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    rest[close + 1..].trim_start().starts_with(':')
 }
 
 fn has_artifact(root: &Path, artifact: &Artifact<'_>) -> bool {
@@ -420,6 +572,99 @@ mod tests {
         ));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_mods_flag_counts_active_player_files_only() {
+        let dir = telemetry_dir("mods");
+        std::fs::create_dir_all(dir.join("mods")).unwrap();
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+
+        assert!(!has_player_mods(&dir));
+
+        for file in [
+            "mods/LuckPerms-Bukkit-5.4.jar",
+            "mods/BlueMap-5.29.jar",
+            "plugins/LuckPerms-Bukkit-5.4.jar",
+            "mods/CoolMod.jar.disabled",
+            "plugins/pack.zip",
+        ] {
+            std::fs::write(dir.join(file), "x").unwrap();
+            assert!(!has_player_mods(&dir), "{file} must not count");
+        }
+
+        // Hytale laddar asset packs (.zip) ur mods/.
+        std::fs::write(dir.join("mods/MyPack.zip"), "zip").unwrap();
+        assert!(has_player_mods(&dir));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_jar_in_plugins_makes_the_server_modded() {
+        let dir = telemetry_dir("plugins");
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        std::fs::write(dir.join("plugins/CoolPlugin.jar"), "jar").unwrap();
+
+        assert!(has_player_mods(&dir));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_jar_is_not_a_mod() {
+        let dir = telemetry_dir("mods-symlink");
+        let outside = telemetry_dir("mods-outside");
+        std::fs::create_dir_all(dir.join("mods")).unwrap();
+        std::fs::write(outside.join("CoolMod.jar"), "jar").unwrap();
+        std::os::unix::fs::symlink(outside.join("CoolMod.jar"), dir.join("mods/CoolMod.jar"))
+            .unwrap();
+
+        assert!(!has_player_mods(&dir));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn recognizes_a_hytale_who_line() {
+        assert!(is_who_line("default (0): : (empty)"));
+        assert!(is_who_line("default (3): Steve, Alex, Herobrine"));
+        assert!(is_who_line("  world_2 (12): Alex"));
+        assert!(!is_who_line("Started world (3): ok"));
+        assert!(!is_who_line("default (x): Steve"));
+        assert!(!is_who_line("default (3) Steve"));
+        assert!(!is_who_line("Steve joined the game"));
+    }
+
+    #[test]
+    fn keeps_the_whole_who_block_for_the_report() {
+        // Flera världar ger flera rader i SAMMA svar; alla ska följa med,
+        // så mastern kan summera dem.
+        let mut reporter = Reporter::new();
+        reporter.collect_new_lines(
+            "srv",
+            None,
+            vec![
+                (
+                    "2026-12-11T10:00:00Z".to_string(),
+                    "default (1): Steve".to_string(),
+                ),
+                (
+                    "2026-12-11T10:00:01Z".to_string(),
+                    "nether (2): Steve, Alex".to_string(),
+                ),
+            ],
+        );
+
+        assert_eq!(
+            reporter.who.get("srv").map(|block| block.lines.clone()),
+            Some(vec![
+                "default (1): Steve".to_string(),
+                "nether (2): Steve, Alex".to_string(),
+            ])
+        );
     }
 
     #[test]

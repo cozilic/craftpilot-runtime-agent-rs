@@ -22,7 +22,7 @@ use crate::rcon;
 use crate::sftp::SftpService;
 use crate::snapshot::Snapshotter;
 use crate::state::StateStore;
-use crate::telemetry::{Artifact, Reporter};
+use crate::telemetry::{has_player_mods, is_who_line, Artifact, Reporter};
 use crate::tunnel::TunnelService;
 
 /// Hur ofta servertelemetrin (inkl. loggrader) skickas. Regelgrinden och
@@ -1669,6 +1669,21 @@ impl Agent {
                         .map(|meta| meta.len() >= artifact.min_bytes)
                         .unwrap_or(false)
                 });
+                // Samma fält som containervägen (2026-12-11): noden äger
+                // filerna och konsolen även när servern körs som process.
+                let has_mods = has_player_mods(&server_root);
+                let who_lines = if process.status == "ONLINE" {
+                    process
+                        .logs
+                        .iter()
+                        .map(|(_, text)| text)
+                        .filter(|text| is_who_line(text))
+                        .take(64)
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 crate::telemetry::Sample {
                     status: process.status,
                     cpu_percent: process.cpu_percent,
@@ -1681,6 +1696,8 @@ impl Agent {
                     network_rx_bytes: None,
                     network_tx_bytes: None,
                     artifact_present,
+                    has_mods,
+                    who_lines,
                     logs: process.logs,
                     cursor: Some(process.cursor.to_string()),
                 }
@@ -1750,6 +1767,15 @@ impl Agent {
             }
             if let Some(value) = sample.artifact_present {
                 report.insert("artifact_present".into(), json!(value));
+            }
+            // MODS-etiketten i panelen (2026-12-11): mastern kan inte läsa
+            // nodens filer, så svaret följer med varje rapport.
+            report.insert("has_mods".into(), json!(sample.has_mods));
+            // Hytales spelarantal (2026-12-11): spelet saknar Server List
+            // Ping, så mastern summerar `who`-svaret ur konsolen — en rad
+            // per värld.
+            if !sample.who_lines.is_empty() {
+                report.insert("who_lines".into(), json!(sample.who_lines));
             }
             insert_network_counters(
                 &mut report,
