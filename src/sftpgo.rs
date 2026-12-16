@@ -2,8 +2,9 @@
 //! konton och mappar (docs/RUNTIME-NODE-SFTP.md i CraftPilot-repot).
 //!
 //! Mastern äger behörigheten: den skickar en fullständig lista med
-//! `username`, publika nycklar och `folders[] = {name, server_id}`. Agenten
-//! får aldrig hitta på ett konto eller en mapp själv — den bygger bara
+//! `username`, publika nycklar och
+//! `folders[] = {name, server_id, quota_bytes, read_only}`. Agenten får aldrig
+//! hitta på ett konto eller en mapp själv — den bygger bara
 //! sökvägen ur `server_id` och vägrar allt som inte ligger under data-roten.
 //!
 //! Inga lösenord lagras här: lösenordskanalen (`sftp-password`) levererar en
@@ -39,6 +40,20 @@ const DEFAULT_FILE_GID: u32 = 33;
 pub struct SftpFolder {
     pub name: String,
     pub server_id: String,
+    /// Serverns datakvot i byte (0 = obegränsat). Äldre master saknar fältet.
+    #[serde(default)]
+    pub quota_bytes: i64,
+    /// Servern ligger redan över kvoten: mappningen ska vara läsbar bara.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// En mapp som ska mountas för ett konto, med kvot och skrivrätt från state.
+#[derive(Debug, Clone)]
+pub(crate) struct UserFolder {
+    pub name: String,
+    pub quota_bytes: i64,
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -184,6 +199,9 @@ impl SftpGoClient {
                 continue;
             }
             for folder in &user.folders {
+                if folder.quota_bytes < 0 {
+                    return Err(AgentError::Runtime("sftp folder quota is invalid".into()));
+                }
                 match server_mount(folder, cfg.data_root) {
                     Some(mount) => {
                         folders.insert(mount.name, mount.mapped);
@@ -214,7 +232,7 @@ impl SftpGoClient {
                 continue;
             }
 
-            let mut pairs: Vec<(String, String)> = Vec::new();
+            let mut pairs: Vec<UserFolder> = Vec::new();
             let mut derived_owner: Option<(u32, u32)> = None;
             let mut differing_owners = 0usize;
             for folder in &user.folders {
@@ -228,7 +246,11 @@ impl SftpGoClient {
                         _ => {}
                     }
                 }
-                pairs.push((mount.name, mount.mapped));
+                pairs.push(UserFolder {
+                    name: mount.name,
+                    quota_bytes: folder.quota_bytes,
+                    read_only: folder.read_only,
+                });
             }
             if differing_owners > 0 {
                 // SFTPGo har en uid/gid per konto, inte per mapp. Den första
@@ -400,6 +422,22 @@ impl SftpGoClient {
         match status {
             200 | 204 | 404 => Ok(()),
             _ => Err(request_error(status, "delete user", &value)),
+        }
+    }
+
+    /// Starta SFTPGo:s kvotskanning av en mapp. 404 (mappen finns inte än)
+    /// och 409 (en skanning pågår) är ofarliga.
+    pub async fn scan_folder(&mut self, name: &str) -> Result<()> {
+        let (status, value) = self
+            .send(
+                Method::POST,
+                &format!("api/v2/quotas/folders/{}/scan", path_segment(name)?),
+                None,
+            )
+            .await?;
+        match status {
+            200..=299 | 404 | 409 => Ok(()),
+            _ => Err(request_error(status, "scan folder quota", &value)),
         }
     }
 
@@ -581,10 +619,10 @@ fn valid_public_key(key: &str) -> bool {
 /// kräver minst en autentiseringsmetod, alltså en giltig nyckel eller ett
 /// lösenord som redan är (eller strax blir) applicerat. Lösenordet läggs
 /// aldrig i det här objektet — det gör `apply_with_passwords`.
-pub fn desired_user(
+pub(crate) fn desired_user(
     username: &str,
     public_keys: &[String],
-    folders: &[(String, String)],
+    folders: &[UserFolder],
     file_uid: u32,
     file_gid: u32,
     has_password: bool,
@@ -605,19 +643,30 @@ pub fn desired_user(
     }
 
     let mut seen_folders = BTreeSet::new();
-    let virtual_folders: Vec<Value> = folders
-        .iter()
-        .filter(|(name, _)| valid_slug(name))
-        .filter(|(name, _)| seen_folders.insert(name.clone()))
-        .map(|(name, _)| {
-            json!({
-                "name": name,
-                "virtual_path": format!("/{name}"),
-                "quota_size": 0,
-                "quota_files": 0,
-            })
-        })
-        .collect();
+    let mut virtual_folders = Vec::new();
+    let mut permissions = serde_json::Map::new();
+    permissions.insert("/".to_string(), json!(["*"]));
+    for folder in folders {
+        if !valid_slug(&folder.name) || !seen_folders.insert(folder.name.clone()) {
+            continue;
+        }
+        // SFTPGo stoppar skrivningar vid quota_size; read_only är
+        // säkerhetsnätet när servern redan ligger över kvoten.
+        permissions.insert(
+            format!("/{}", folder.name),
+            if folder.read_only {
+                json!(["list", "download"])
+            } else {
+                json!(["*"])
+            },
+        );
+        virtual_folders.push(json!({
+            "name": folder.name,
+            "virtual_path": format!("/{}", folder.name),
+            "quota_size": folder.quota_bytes.max(0),
+            "quota_files": 0,
+        }));
+    }
     if virtual_folders.is_empty() {
         return None;
     }
@@ -629,7 +678,7 @@ pub fn desired_user(
         "home_dir": format!("/srv/sftpgo/data/{username}"),
         "public_keys": keys,
         // Hela trädet, men bara de virtual folders som mastern räknat ut.
-        "permissions": {"/": ["*"]},
+        "permissions": Value::Object(permissions),
         "virtual_folders": virtual_folders,
         "uid": file_uid,
         "gid": file_gid,
@@ -659,10 +708,11 @@ fn user_matches(existing: &Value, desired: &Value) -> bool {
         && existing.get("gid").and_then(Value::as_u64) == desired.get("gid").and_then(Value::as_u64)
         && keys(existing) == keys(desired)
         && user_folders(existing) == user_folders(desired)
+        && user_permissions(existing) == user_permissions(desired)
 }
 
 /// Kontots mappar som SFTPGo har dem: namn och virtuell sökväg.
-fn user_folders(value: &Value) -> BTreeSet<(String, String)> {
+fn user_folder_mounts(value: &Value) -> BTreeSet<(String, String)> {
     value
         .get("virtual_folders")
         .and_then(Value::as_array)
@@ -680,12 +730,62 @@ fn user_folders(value: &Value) -> BTreeSet<(String, String)> {
         .unwrap_or_default()
 }
 
-/// Sant när uppdateringen lägger till eller tar bort mappar för kontot. Bara då
-/// ska SFTPGo stänga kontots sessioner: SFTPGo läser kontot vid inloggning, så
-/// en ny mapp syns annars först vid nästa inloggning. Ett nyckel- eller
-/// ägarbyte lämnar pågående överföringar i fred.
+/// Kontots mappar som SFTPGo har dem: namn, virtuell sökväg och kvot.
+fn user_folders(value: &Value) -> BTreeSet<(String, String, i64)> {
+    value
+        .get("virtual_folders")
+        .and_then(Value::as_array)
+        .map(|folders| {
+            folders
+                .iter()
+                .filter_map(|folder| {
+                    Some((
+                        folder.get("name")?.as_str()?.to_string(),
+                        folder.get("virtual_path")?.as_str()?.to_string(),
+                        folder
+                            .get("quota_size")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Kontots mappbehörigheter per virtuell sökväg.
+fn user_permissions(value: &Value) -> BTreeMap<String, BTreeSet<String>> {
+    value
+        .get("permissions")
+        .and_then(Value::as_object)
+        .map(|permissions| {
+            permissions
+                .iter()
+                .map(|(path, allowed)| {
+                    let allowed = allowed
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (path.clone(), allowed)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Sant när uppdateringen ändrar kontots mappar eller mappbehörigheter. Bara
+/// då ska SFTPGo stänga kontots sessioner: SFTPGo läser kontot vid inloggning,
+/// så en ny mapp eller read_only syns annars först vid nästa inloggning. Ett
+/// nyckel-, kvot- eller ägarbyte lämnar pågående överföringar i fred.
 fn folders_changed(current: &Value, desired: &Value) -> bool {
-    user_folders(current) != user_folders(desired)
+    user_folder_mounts(current) != user_folder_mounts(desired)
+        || user_permissions(current) != user_permissions(desired)
 }
 
 /// Kontots URL. `disconnect=1` stänger kontots öppna sessioner efter
@@ -859,6 +959,14 @@ mod tests {
         serde_json::from_value(json!({ "revision": "r1", "users": users })).unwrap()
     }
 
+    fn user_folder(name: &str, quota_bytes: i64, read_only: bool) -> UserFolder {
+        UserFolder {
+            name: name.to_string(),
+            quota_bytes,
+            read_only,
+        }
+    }
+
     fn user(name: &str, key: bool, folder: bool) -> Value {
         json!({
             "username": name,
@@ -912,7 +1020,7 @@ mod tests {
 
     #[test]
     fn a_user_without_keys_is_never_created() {
-        let folders = vec![("myserver-ab12cd".to_string(), format!("/mount/{SERVER_ID}"))];
+        let folders = vec![user_folder("myserver-ab12cd", 0, false)];
         assert!(desired_user("u42", &[], &folders, 33, 33, false).is_none());
         assert!(desired_user("u42", &["garbage".to_string()], &folders, 33, 33, false).is_none());
         assert!(desired_user(
@@ -931,7 +1039,7 @@ mod tests {
 
     #[test]
     fn desired_user_maps_each_folder_at_its_slug_without_a_password() {
-        let folders = vec![("myserver-ab12cd".to_string(), format!("/mount/{SERVER_ID}"))];
+        let folders = vec![user_folder("myserver-ab12cd", 1_048_576, true)];
         let payload = desired_user(
             "u42",
             &["ssh-ed25519 AAAA x".to_string()],
@@ -950,6 +1058,13 @@ mod tests {
             payload["virtual_folders"][0]["virtual_path"],
             "/myserver-ab12cd"
         );
+        assert_eq!(payload["virtual_folders"][0]["quota_size"], 1_048_576);
+        assert_eq!(payload["virtual_folders"][0]["quota_files"], 0);
+        assert_eq!(
+            payload["permissions"]["/myserver-ab12cd"],
+            json!(["list", "download"])
+        );
+        assert_eq!(payload["permissions"]["/"], json!(["*"]));
         assert!(payload.get("password").is_none());
     }
 
@@ -1015,6 +1130,8 @@ mod tests {
         let folder = SftpFolder {
             name: "myserver-ab12cd".into(),
             server_id: SERVER_ID.into(),
+            quota_bytes: 0,
+            read_only: false,
         };
 
         assert!(server_mount(&folder, &root).is_none());
@@ -1249,6 +1366,145 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    #[tokio::test]
+    async fn apply_sets_folder_quota_and_read_only_permissions() {
+        let root = temp_dir("quota");
+        std::fs::create_dir_all(root.join(SERVER_ID)).unwrap();
+        let server = MockSftpGo::start().await;
+        let mut client = server.client().await;
+        let cfg = ApplyConfig {
+            data_root: &root,
+            file_uid: None,
+            file_gid: None,
+        };
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII27tFLzuyH+m76qcssy22gIecV3AWkMIPWBSZvkSS test@host";
+        let quota_user = |quota_bytes: i64, read_only: bool| {
+            json!({
+                "username": "u42",
+                "public_keys": [key],
+                "folders": [{
+                    "name": "myserver-ab12cd",
+                    "server_id": SERVER_ID,
+                    "quota_bytes": quota_bytes,
+                    "read_only": read_only,
+                }],
+            })
+        };
+
+        client
+            .apply(&state(vec![quota_user(1_048_576, true)]), &cfg)
+            .await
+            .unwrap();
+        let stored = server.user("u42").unwrap();
+        assert_eq!(stored["virtual_folders"][0]["quota_size"], 1_048_576);
+        assert_eq!(
+            stored["permissions"]["/myserver-ab12cd"],
+            json!(["list", "download"])
+        );
+
+        // Kvotändring uppdaterar kontot men kastar inte ut sessioner.
+        server.clear_requests();
+        client
+            .apply(&state(vec![quota_user(2_097_152, true)]), &cfg)
+            .await
+            .unwrap();
+        let requests = server.requests();
+        assert!(
+            requests.contains(&"PUT /api/v2/users/u42".to_string()),
+            "{requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.contains("disconnect=1")),
+            "{requests:?}"
+        );
+        assert_eq!(
+            server.user("u42").unwrap()["virtual_folders"][0]["quota_size"],
+            2_097_152
+        );
+
+        // Skrivrätt igen: behörigheten ändras och sessionerna stängs.
+        server.clear_requests();
+        client
+            .apply(&state(vec![quota_user(2_097_152, false)]), &cfg)
+            .await
+            .unwrap();
+        let requests = server.requests();
+        assert!(
+            requests.contains(&"PUT /api/v2/users/u42?disconnect=1".to_string()),
+            "{requests:?}"
+        );
+        let stored = server.user("u42").unwrap();
+        assert_eq!(stored["permissions"]["/myserver-ab12cd"], json!(["*"]));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_rejects_a_negative_folder_quota() {
+        let root = temp_dir("bad-quota");
+        std::fs::create_dir_all(root.join(SERVER_ID)).unwrap();
+        let server = MockSftpGo::start().await;
+        let mut client = server.client().await;
+        let bad = json!({
+            "username": "u42",
+            "public_keys": ["ssh-ed25519 AAAA x"],
+            "folders": [{
+                "name": "myserver-ab12cd",
+                "server_id": SERVER_ID,
+                "quota_bytes": -1,
+            }],
+        });
+        let result = client
+            .apply(
+                &state(vec![bad]),
+                &ApplyConfig {
+                    data_root: &root,
+                    file_uid: None,
+                    file_gid: None,
+                },
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(server.user("u42").is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn scan_folder_starts_a_quota_scan_and_ignores_missing_folder() {
+        let root = temp_dir("scan");
+        std::fs::create_dir_all(root.join(SERVER_ID)).unwrap();
+        let server = MockSftpGo::start().await;
+        let mut client = server.client().await;
+        client
+            .apply(
+                &state(vec![user("u42", true, true)]),
+                &ApplyConfig {
+                    data_root: &root,
+                    file_uid: None,
+                    file_gid: None,
+                },
+            )
+            .await
+            .unwrap();
+        server.clear_requests();
+
+        client.scan_folder("myserver-ab12cd").await.unwrap();
+        client.scan_folder("missing-ab12cd").await.unwrap();
+        let requests = server.requests();
+        assert!(
+            requests.contains(&"POST /api/v2/quotas/folders/myserver-ab12cd/scan".to_string()),
+            "{requests:?}"
+        );
+        assert!(
+            requests.contains(&"POST /api/v2/quotas/folders/missing-ab12cd/scan".to_string()),
+            "{requests:?}"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn the_user_path_disconnects_only_when_asked() {
         assert_eq!(user_path("u42", false).unwrap(), "api/v2/users/u42");
@@ -1285,6 +1541,17 @@ mod tests {
             &json!({"virtual_folders": []})
         ));
         assert!(folders_changed(&json!({}), &two));
+
+        let read_only = json!({
+            "virtual_folders": [{"name": "myserver-ab12cd", "virtual_path": "/myserver-ab12cd"}],
+            "permissions": {"/": ["*"], "/myserver-ab12cd": ["list", "download"]},
+        });
+        let writable = json!({
+            "virtual_folders": [{"name": "myserver-ab12cd", "virtual_path": "/myserver-ab12cd"}],
+            "permissions": {"/": ["*"], "/myserver-ab12cd": ["*"]},
+        });
+        assert!(folders_changed(&writable, &read_only));
+        assert!(!folders_changed(&read_only, &read_only));
     }
 
     const SECOND_SERVER_ID: &str = "2b1c8d2f-aaaa-bbbb-cccc-ddddeeeeffff";
@@ -1581,6 +1848,14 @@ mod tests {
                 let mapped = value["mapped_path"].as_str().unwrap().to_string();
                 state.lock().unwrap().folders.insert(name, mapped);
                 (201, value)
+            }
+            _ if path.starts_with("/api/v2/quotas/folders/") && path.ends_with("/scan") => {
+                let name = &path["/api/v2/quotas/folders/".len()..path.len() - "/scan".len()];
+                if state.lock().unwrap().folders.contains_key(name) {
+                    (202, json!({"message": "Scan started"}))
+                } else {
+                    (404, json!({"error": "not found"}))
+                }
             }
             _ if path.starts_with("/api/v2/users/") => {
                 let name = &path["/api/v2/users/".len()..];
