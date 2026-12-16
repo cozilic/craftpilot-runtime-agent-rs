@@ -25,8 +25,8 @@ use crate::config::Config;
 use crate::error::{AgentError, Result};
 use crate::model::NodeCapabilities;
 use crate::sftpgo::{
-    host_key_fingerprint, managed_username, ApplyConfig, PasswordIntent, SftpGoClient, SftpSecret,
-    SftpState, SftpStatusReport, CONTAINER_SERVERS_ROOT,
+    host_key_fingerprint, managed_username, valid_slug, ApplyConfig, PasswordIntent, SftpGoClient,
+    SftpSecret, SftpState, SftpStatusReport, CONTAINER_SERVERS_ROOT,
 };
 use crate::state::{SftpPasswordState, StateStore};
 
@@ -36,6 +36,10 @@ const CONTAINER_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// En idempotent om-applicering då och då läker en SFTPGo som tappat sin
 /// databas (återställd volym) utan att revisionen ändrats.
 const APPLY_REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
+/// SFTPGo räknar bara filer som skrivs via SFTPGo själv; filer från spelet
+/// eller panelen syns i kvoten först efter en skanning. En per mapp var 5:e
+/// minut räcker och håller nere belastningen på noden.
+const QUOTA_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Första `docker run` kan behöva pulla imagen.
 const DOCKER_PULL_TIMEOUT: Duration = Duration::from_secs(300);
 /// Ett misslyckat bakgrundspull (nätet nere, fel tag) får inte försöka i
@@ -80,6 +84,7 @@ pub struct SftpService {
     image_pull_started_at: Option<Instant>,
     applied_revision: Option<String>,
     applied_at: Option<Instant>,
+    last_quota_scan: Option<Instant>,
     fingerprint: Option<String>,
     capabilities: NodeCapabilities,
     /// Revisioner där hemligheten redan efterfrågats och inte fanns hos
@@ -126,6 +131,7 @@ impl SftpService {
             image_pull_started_at: None,
             applied_revision: None,
             applied_at: None,
+            last_quota_scan: None,
             fingerprint: None,
             capabilities: NodeCapabilities::default(),
             missing_secrets: BTreeMap::new(),
@@ -151,6 +157,7 @@ impl SftpService {
         self.container_checked_at = None;
         self.applied_revision = None;
         self.applied_at = None;
+        self.last_quota_scan = None;
     }
 
     /// Ser till att containern kör, hämtar masterns state och applicerar det
@@ -220,7 +227,11 @@ impl SftpService {
 
             self.applied_revision = Some(state.revision.clone());
             self.applied_at = Some(Instant::now());
+            // En ny eller ändrad mapp ska skannas direkt.
+            self.last_quota_scan = None;
         }
+
+        self.sync_quota_usage(&state).await;
 
         self.capabilities = NodeCapabilities {
             // Lösenordskanalen annonseras bara tillsammans med `sftp`, alltså
@@ -233,6 +244,27 @@ impl SftpService {
             tunnel_token_missing: false,
         };
         Ok(())
+    }
+
+    /// Låt SFTPGo skanna mapparnas faktiska utrymme (högst var 5:e minut).
+    /// Fel loggas men stoppar inte SFTP-synken.
+    async fn sync_quota_usage(&mut self, state: &SftpState) {
+        let due = self
+            .last_quota_scan
+            .is_none_or(|at| at.elapsed() >= QUOTA_SYNC_INTERVAL);
+        if !due {
+            return;
+        }
+        let names = quota_folder_names(state);
+        if names.is_empty() {
+            return;
+        }
+        self.last_quota_scan = Some(Instant::now());
+        for name in names {
+            if let Err(err) = self.client.scan_folder(&name).await {
+                warn!(folder = %name, error = %err, "sftp quota scan failed");
+            }
+        }
     }
 
     /// Räknar ut lösenordsavsikterna och hämtar hemligheten **högst en gång**
@@ -695,6 +727,18 @@ struct PasswordPlan {
     fetch: Vec<(String, u64)>,
 }
 
+/// Unika, giltiga mappnamn för agentens konton i state.
+fn quota_folder_names(state: &SftpState) -> BTreeSet<String> {
+    state
+        .users
+        .iter()
+        .filter(|user| managed_username(&user.username))
+        .flat_map(|user| user.folders.iter())
+        .filter(|folder| valid_slug(&folder.name))
+        .map(|folder| folder.name.clone())
+        .collect()
+}
+
 /// Ren planläggning, så reglerna kan testas utan master och SFTPGo. `secrets`
 /// är tom innan hämtningen; `attempted` är de revisioner som redan efterfrågats
 /// utan resultat.
@@ -1064,7 +1108,11 @@ mod tests {
         assert!(crate::sftpgo::desired_user(
             "u42",
             &[],
-            &[("myserver-ab12cd".to_string(), "/mnt".to_string())],
+            &[crate::sftpgo::UserFolder {
+                name: "myserver-ab12cd".to_string(),
+                quota_bytes: 0,
+                read_only: false,
+            }],
             33,
             33,
             false,
@@ -1166,6 +1214,26 @@ mod tests {
             serde_json::json!({ "revision": 7, "has_password": true })
         );
         assert_eq!(value.as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn quota_scans_cover_only_managed_users_valid_folders_once() {
+        let state: SftpState = serde_json::from_value(serde_json::json!({
+            "revision": "r1",
+            "users": [
+                {"username": "u42", "folders": [
+                    {"name": "myserver-ab12cd", "server_id": "1f0a9c1e-1111-2222-3333-444455556666"},
+                    {"name": "myserver-ab12cd", "server_id": "1f0a9c1e-1111-2222-3333-444455556666"},
+                    {"name": "../bad", "server_id": "1f0a9c1e-1111-2222-3333-444455556666"}
+                ]},
+                {"username": "admin", "folders": [
+                    {"name": "admin-folder", "server_id": "1f0a9c1e-1111-2222-3333-444455556666"}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let names = quota_folder_names(&state);
+        assert_eq!(names, BTreeSet::from(["myserver-ab12cd".to_string()]));
     }
 
     #[test]
